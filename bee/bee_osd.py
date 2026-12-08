@@ -298,6 +298,16 @@ class OsdEngine:
         out["map"] = self.get_map_meta()
         return out
 
+    def get_utc_epoch(self, mono_now: Optional[float] = None) -> float:
+        """Return effective POSIX UTC epoch, falling back to GNSS UTC on unsynced cold boots."""
+        now = mono_now if mono_now is not None else time.monotonic()
+        sys_epoch = time.time()
+        with self._patch_lock:
+            anchor = self._gnss_utc_anchor
+        if sys_epoch < VALID_EPOCH_MIN and anchor is not None:
+            return anchor[0] + (now - anchor[1])
+        return sys_epoch
+
     def get_patch(self, frame_w: int, frame_h: int, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Return a cached or freshly rendered NV12 OSD patch for the current frame."""
         if not cfg.get("osd_enabled", True):
@@ -308,12 +318,7 @@ class OsdEngine:
             return None
 
         now = time.monotonic()
-        sys_epoch = time.time()
-        # If system RTC is unsynced on cold offline boot (year 2000), derive UTC from GNSS.
-        if sys_epoch < VALID_EPOCH_MIN and self._gnss_utc_anchor is not None:
-            eff_epoch = self._gnss_utc_anchor[0] + (now - self._gnss_utc_anchor[1])
-        else:
-            eff_epoch = sys_epoch
+        eff_epoch = self.get_utc_epoch(now)
         sec_bucket = int(eff_epoch)
         cfg_sig = (
             frame_w,

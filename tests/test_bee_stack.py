@@ -9,7 +9,10 @@ Architectural Context:
     validation, and HA telemetry flattening) can be regression-tested locally.
 """
 
+import base64
+import datetime
 import json
+import math
 import os
 import subprocess
 import sys
@@ -65,6 +68,8 @@ if "werkzeug" in sys.modules and "werkzeug.serving" in sys.modules:
 import bee_main  # noqa: E402
 import bee_osd  # noqa: E402
 import config_store  # noqa: E402
+import event_engine  # noqa: E402
+import onvif_server  # noqa: E402
 import update_maps  # noqa: E402
 import wifi_manager  # noqa: E402
 
@@ -81,6 +86,11 @@ class TestConfigStore(unittest.TestCase):
             self.assertEqual(cfg["orientation"], "normal")
             self.assertEqual(cfg["osd_bg_style"], "translucent")
             self.assertFalse(cfg["osd_speed_alert"])
+            self.assertTrue(cfg["auto_day_night"])
+            self.assertTrue(cfg["onvif_events_enabled"])
+            self.assertTrue(cfg["imu_trigger_enabled"])
+            self.assertAlmostEqual(cfg["imu_threshold_g"], 0.65)
+            self.assertEqual(cfg["event_hold_s"], 15)
             self.assertTrue(len(cfg["api_token"]) >= 32)
             self.assertTrue(len(cfg["onvif_pass"]) >= 16)
 
@@ -96,12 +106,18 @@ class TestConfigStore(unittest.TestCase):
                 "orientation": "rotate_180",
                 "osd_speed_alert": "true",
                 "thermal_guard_enabled": False,
+                "auto_day_night": "false",
+                "imu_threshold_g": 9.9,
+                "event_hold_s": 2,
             })
             self.assertEqual(updated["fps"], 30)
             self.assertEqual(updated["mode"], "1440p_osd")
             self.assertEqual(updated["orientation"], "rotate_180")
             self.assertTrue(updated["osd_speed_alert"])
             self.assertFalse(updated["thermal_guard_enabled"])
+            self.assertFalse(updated["auto_day_night"])
+            self.assertAlmostEqual(updated["imu_threshold_g"], 3.0)
+            self.assertEqual(updated["event_hold_s"], 5)
             h2 = cs.get_config_hash()
             self.assertNotEqual(h1, h2)
 
@@ -174,6 +190,8 @@ class TestOsdHelpers(unittest.TestCase):
         self.assertEqual(bee_osd._format_timestamp("UTC+10", "%Y-%m-%d %H:%M:%S", ep), "2026-12-09 11:30:00")
         self.assertEqual(bee_osd._format_timestamp("Australia/Brisbane", "%Y-%m-%d %H:%M:%S", ep), "2026-12-09 11:30:00")
         self.assertIsNone(bee_osd._parse_utc_epoch("2000-01-01 00:00:05"))
+        eng = bee_osd.OsdEngine(db_path="/nonexistent.db", gps_path="/nonexistent.json")
+        self.assertIsInstance(eng.get_utc_epoch(), float)
 
 
 class TestMapRegions(unittest.TestCase):
@@ -232,12 +250,33 @@ class TestHaPoller(unittest.TestCase):
                     "orientation": "rotate_180",
                     "timezone": "Australia/Brisbane",
                     "speed_unit": "km/h",
+                    "auto_day_night": True,
                     "exposure_comp": -1,
                     "thermal_guard_enabled": False,
+                    "onvif_events_enabled": True,
+                    "imu_trigger_enabled": True,
+                    "imu_threshold_g": 0.75,
+                    "event_hold_s": 20,
                 },
-                "stream": {"streaming": True, "mode": "1440p_osd", "width": 2560, "height": 1440, "target_fps": 20, "actual_fps": 10.1, "sub_fps": 14.5, "bitrate_mbps": 6.2, "thermal_throttled": True, "restarts": 0, "last_error": ""},
+                "stream": {
+                    "streaming": True,
+                    "mode": "1440p_osd",
+                    "width": 2560,
+                    "height": 1440,
+                    "target_fps": 20,
+                    "actual_fps": 10.1,
+                    "sub_fps": 14.5,
+                    "bitrate_mbps": 6.2,
+                    "thermal_throttled": True,
+                    "solar_elevation_deg": 45.2,
+                    "active_exposure_profile": "day",
+                    "restarts": 0,
+                    "last_error": "",
+                },
                 "telemetry": {"gnss_fix": True, "satellites_used": 9, "speed_kmh": 60, "speed_limit_kmh": 60, "street": "Main Rd", "suburb": "Testville", "lat": -27.5, "lon": 153.0, "map": {"installed": True, "scope": "au-all", "build_date": "2026-12-09T00:00:00Z", "geofabrik_last_modified": "Tue, 01 Dec 2026", "road_count": 1000, "place_count": 50, "db_size_mb": 10.0}},
                 "wifi": {"ssid": "VanAP", "backup_ssid": "HomeAP", "ip": "192.0.2.10", "signal_dbm": -42, "reconnect_attempts": 2, "update_status": "idle", "update_message": "", "scan_results": [{"label": "VanAP  |  -42 dBm · 2.4G · WPA2"}], "scanned_at": 1796745001},
+                "events": {"motion_active": True, "seq": 3, "imu_available": True, "current_g": 0.12, "peak_g": 0.88, "event_count": 4, "last_event_reason": "imu_0.88g", "last_event_at": 1796745002, "onvif_subscribers": 1},
+                "onvif": {"user": "protect", "pass": "TestOnvifPass99", "ip": "192.0.2.10", "port": 8080, "port_80_enabled": True, "address": "192.0.2.10:8080", "rtsp_main": "rtsp://192.0.2.10:8554/main", "rtsp_sub": "rtsp://192.0.2.10:8554/sub"},
                 "map_update": {"status": "idle", "scope": "", "message": "", "latest_available": "", "update_available": False},
             }
 
@@ -310,6 +349,22 @@ class TestHaPoller(unittest.TestCase):
                 self.assertFalse(flat["cfg_thermal_guard_enabled"])
                 self.assertEqual(flat["wifi_reconnect_attempts"], 2)
                 self.assertEqual(flat["wifi_scan_options"], ["VanAP  |  -42 dBm · 2.4G · WPA2"])
+                self.assertTrue(flat["motion_active"])
+                self.assertTrue(flat["imu_available"])
+                self.assertAlmostEqual(flat["imu_peak_g"], 0.88)
+                self.assertEqual(flat["event_count"], 4)
+                self.assertEqual(flat["last_event_reason"], "imu_0.88g")
+                self.assertEqual(flat["onvif_subscribers"], 1)
+                self.assertAlmostEqual(flat["solar_elevation_deg"], 45.2)
+                self.assertEqual(flat["cfg_imu_threshold_g"], 0.75)
+                self.assertEqual(flat["cfg_event_hold_s"], 20)
+                self.assertEqual(flat["onvif_user"], "protect")
+                self.assertEqual(flat["onvif_pass"], "TestOnvifPass99")
+                self.assertEqual(flat["onvif_ip"], "192.0.2.10")
+                self.assertEqual(flat["onvif_port"], 8080)
+                self.assertEqual(flat["onvif_address"], "192.0.2.10:8080")
+                self.assertEqual(flat["rtsp_main_url"], "rtsp://192.0.2.10:8554/main")
+                self.assertEqual(flat["rtsp_sub_url"], "rtsp://192.0.2.10:8554/sub")
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -348,6 +403,132 @@ class TestHousekeepingPruner(unittest.TestCase):
             self.assertTrue(new_evt.exists())
             self.assertTrue(live_gps.exists())
             self.assertTrue(db_file.exists())
+
+
+class TestEventEngine(unittest.TestCase):
+    """Verify real Bee IMU protobuf decoding, G-force triggers, and offline solar Day/Night."""
+
+    def test_decode_real_bee_imu_protobuf(self) -> None:
+        raw_hex = (
+            "0a27323032362d31322d30382031383a31323a30312e373335303236313731202b3030303020555443"
+            "121b09ca006580324099bf11c6c8626431b2e8bf19a158502c2816e4bf"
+            "1a1b09ded7ee6bf7b5fb3f119c204e102788b33f19e5427221b990ec3f"
+            "21c8711cc7719c4740"
+            "2a27323032362d31322d30382031383a31323a30312e363531393536353732202b3030303020555443"
+            "320410aec301"
+        )
+        decoded = event_engine.decode_imu_protobuf(bytes.fromhex(raw_hex))
+        self.assertIsNotNone(decoded)
+        assert decoded is not None
+        g_mag = math.sqrt(decoded["ax"] ** 2 + decoded["ay"] ** 2 + decoded["az"] ** 2)
+        self.assertGreater(g_mag, 0.95)
+        self.assertLess(g_mag, 1.05)
+        self.assertGreater(decoded["temp_c"], 40.0)
+        self.assertLess(decoded["temp_c"], 55.0)
+        self.assertIsNone(event_engine.decode_imu_protobuf(b""))
+
+    def test_imu_adaptive_baseline_spike_and_expiry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cs = config_store.ConfigStore(path=os.path.join(td, "config.json"))
+            cs.update({"imu_threshold_g": 0.65, "event_hold_s": 10})
+            ee = event_engine.EventEngine(cs)
+
+            # Tilted windshield resting gravity ~1G
+            for i in range(5):
+                d = ee.process_imu_sample(-0.02, -0.77, -0.63, now_t=100.0 + i * 0.1)
+                self.assertLess(d, 0.05)
+            self.assertFalse(ee.get_status(now_t=100.5)["motion_active"])
+
+            # Hard braking / impact +0.85G along Y
+            spike = ee.process_imu_sample(-0.02, 0.08, -0.63, now_t=101.0)
+            self.assertGreater(spike, 0.80)
+            st = ee.get_status(now_t=101.0)
+            self.assertTrue(st["motion_active"])
+            self.assertEqual(st["event_count"], 1)
+            self.assertTrue(st["last_event_reason"].startswith("imu_"))
+
+            # Should clear once event_hold_s elapses
+            self.assertFalse(ee.check_expiry(now_t=105.0))
+            self.assertTrue(ee.check_expiry(now_t=112.0))
+            self.assertFalse(ee.get_status(now_t=112.0)["motion_active"])
+
+    def test_solar_elevation_day_night(self) -> None:
+        noon_utc = datetime.datetime(2026, 12, 9, 2, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
+        midnight_utc = datetime.datetime(2026, 12, 9, 14, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
+        elev_day = event_engine.compute_solar_elevation_deg(-27.47, 153.02, epoch_s=noon_utc)
+        elev_night = event_engine.compute_solar_elevation_deg(-27.47, 153.02, epoch_s=midnight_utc)
+        self.assertGreater(elev_day, 40.0)
+        self.assertLess(elev_night, -20.0)
+        self.assertEqual(event_engine.solar_exposure_profile(-27.47, 153.02, epoch_s=noon_utc), "day")
+        self.assertEqual(event_engine.solar_exposure_profile(-27.47, 153.02, epoch_s=midnight_utc), "night")
+
+
+class TestOnvifPullPoint(unittest.TestCase):
+    """Verify ONVIF Event Service capabilities, PullPoint subscription, and MotionAlarm transitions."""
+
+    def test_pullpoint_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cs = config_store.ConfigStore(path=os.path.join(td, "config.json"))
+            ee = event_engine.EventEngine(cs)
+            srv = onvif_server.OnvifServer(cs, lambda: (1920, 1080), event_engine=ee)
+            cfg = cs.get()
+            token = base64.b64encode(f"{cfg['onvif_user']}:{cfg['onvif_pass']}".encode("utf-8")).decode("ascii")
+            hdrs = {"Authorization": f"Basic {token}"}
+
+            def soap(action_body: str, path: str = "/onvif/device_service", auth: bool = True) -> tuple:
+                env = (
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
+                    'xmlns:tds="http://www.onvif.org/ver10/device/wsdl" '
+                    'xmlns:tev="http://www.onvif.org/ver10/events/wsdl" '
+                    'xmlns:wsnt="http://docs.oasis-open.org/wsn/b-2">'
+                    f"<s:Body>{action_body}</s:Body></s:Envelope>"
+                ).encode("utf-8")
+                return srv._handle_soap(hdrs if auth else {}, env, "127.0.0.1:8080", 8080, path)
+
+            st, raw = soap("<tds:GetCapabilities><tds:Category>All</tds:Category></tds:GetCapabilities>", auth=False)
+            self.assertEqual(st, 200)
+            self.assertIn(b"/onvif/event_service", raw)
+            self.assertIn(b"<tt:WSPullPointSupport>true</tt:WSPullPointSupport>", raw)
+
+            st, raw = soap("<tds:GetServices><tds:IncludeCapability>true</tds:IncludeCapability></tds:GetServices>", auth=False)
+            self.assertEqual(st, 200)
+            self.assertIn(b"http://www.onvif.org/ver10/events/wsdl", raw)
+            self.assertIn(b'WSPullPointSupport="true"', raw)
+
+            st, raw = soap("<tev:GetEventProperties/>", path="/onvif/event_service")
+            self.assertEqual(st, 200)
+            self.assertIn(b"tns1:VideoSource", raw)
+            self.assertIn(b"CellMotionDetector", raw)
+
+            st, raw = soap("<tev:CreatePullPointSubscription><tev:InitialTerminationTime>PT60S</tev:InitialTerminationTime></tev:CreatePullPointSubscription>", path="/onvif/event_service")
+            self.assertEqual(st, 200)
+            self.assertIn(b"/onvif/subscription/sub-", raw)
+            self.assertEqual(srv.get_subscriber_count(), 1)
+
+            sub_marker = raw.decode("utf-8").split("/onvif/subscription/", 1)[1].split("<", 1)[0]
+            sub_path = f"/onvif/subscription/{sub_marker}"
+
+            # Initial pull emits PropertyOperation=Initialized with false state
+            st, raw = soap("<tev:PullMessages><tev:Timeout>PT1S</tev:Timeout><tev:MessageLimit>10</tev:MessageLimit></tev:PullMessages>", path=sub_path)
+            self.assertEqual(st, 200)
+            self.assertIn(b'PropertyOperation="Initialized"', raw)
+            self.assertIn(b'<tt:SimpleItem Name="State" Value="false"/>', raw)
+
+            # Trigger IMU event and pull immediately
+            ee.trigger_event("imu_0.90g")
+            st, raw = soap("<tev:PullMessages><tev:Timeout>PT2S</tev:Timeout><tev:MessageLimit>10</tev:MessageLimit></tev:PullMessages>", path=sub_path)
+            self.assertEqual(st, 200)
+            self.assertIn(b'PropertyOperation="Changed"', raw)
+            self.assertIn(b'<tt:SimpleItem Name="State" Value="true"/>', raw)
+            self.assertIn(b'<tt:SimpleItem Name="IsMotion" Value="true"/>', raw)
+
+            # Renew & Unsubscribe
+            st, _ = soap("<wsnt:Renew><wsnt:TerminationTime>PT60S</wsnt:TerminationTime></wsnt:Renew>", path=sub_path)
+            self.assertEqual(st, 200)
+            st, _ = soap("<wsnt:Unsubscribe/>", path=sub_path)
+            self.assertEqual(st, 200)
+            self.assertEqual(srv.get_subscriber_count(), 0)
 
 
 if __name__ == "__main__":

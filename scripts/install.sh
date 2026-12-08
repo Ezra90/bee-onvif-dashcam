@@ -98,7 +98,8 @@ ssh "${SSH_TARGET}" "chmod +x /data/bee-onvif/mediamtx /data/bee-onvif/*.py && \
 
 echo "==> Applying initial timezone (${TIMEZONE}) & unit (${SPEED_UNIT})..."
 ssh "${SSH_TARGET}" "python3 -c '
-import json, time
+import sys, time
+sys.path.insert(0, \"/data/bee-onvif\")
 from config_store import ConfigStore
 # Wait briefly for bee-onvif startup to initialize config.json
 for _ in range(10):

@@ -39,6 +39,8 @@ command_line:
         - sub_fps
         - bitrate_mbps
         - thermal_throttled
+        - solar_elevation_deg
+        - active_exposure_profile
         - restarts
         - last_error
         - soc_temp_c
@@ -65,8 +67,28 @@ command_line:
         - cfg_orientation
         - cfg_timezone
         - cfg_speed_unit
+        - cfg_auto_day_night
         - cfg_exposure_comp
         - cfg_thermal_guard_enabled
+        - cfg_onvif_events_enabled
+        - cfg_imu_trigger_enabled
+        - cfg_imu_threshold_g
+        - cfg_event_hold_s
+        - motion_active
+        - imu_available
+        - imu_current_g
+        - imu_peak_g
+        - event_count
+        - last_event_reason
+        - onvif_subscribers
+        - onvif_user
+        - onvif_pass
+        - onvif_ip
+        - onvif_port
+        - onvif_port_80_enabled
+        - onvif_address
+        - rtsp_main_url
+        - rtsp_sub_url
         - gnss_fix
         - satellites_used
         - speed_kmh
@@ -174,6 +196,14 @@ input_boolean:
     name: Thermal Auto-Throttle (82 °C)
     initial: true
     icon: mdi:thermometer-alert
+  bee_dashcam_onvif_events:
+    name: ONVIF Motion Events
+    initial: true
+    icon: mdi:motion-sensor
+  bee_dashcam_imu_trigger:
+    name: IMU G-Force Trigger
+    initial: true
+    icon: mdi:car-brake-alert
   bee_dashcam_map_auto_update:
     name: Auto-Update Maps When Online
     initial: true
@@ -182,6 +212,10 @@ input_boolean:
     name: Unlock Destructive Actions (60s)
     initial: false
     icon: mdi:shield-lock-open-outline
+  bee_dashcam_show_onvif_pass:
+    name: Reveal ONVIF Password (60s)
+    initial: false
+    icon: mdi:eye-outline
 
 input_select:
   bee_dashcam_mode:
@@ -302,6 +336,24 @@ input_number:
     unit_of_measurement: EV
     mode: slider
     icon: mdi:brightness-6
+  bee_dashcam_imu_threshold_g:
+    name: IMU G-Force Threshold
+    min: 0.15
+    max: 3.0
+    step: 0.05
+    initial: 0.65
+    unit_of_measurement: g
+    mode: slider
+    icon: mdi:axis-arrow
+  bee_dashcam_event_hold_s:
+    name: ONVIF Motion Hold Time
+    min: 5
+    max: 60
+    step: 5
+    initial: 15
+    unit_of_measurement: s
+    mode: slider
+    icon: mdi:timer-outline
 
 input_button:
   bee_dashcam_scan_wifi:
@@ -366,13 +418,14 @@ rest_command:
             if (states("input_text.bee_dashcam_map_custom_region") | trim) != ""
             else states("input_select.bee_dashcam_map_region")
           ),
-          "exposure_profile": (
-            ("day" if is_state("sun.sun", "above_horizon") else "night")
-            if is_state("input_boolean.bee_dashcam_auto_day_night", "on")
-            else states("input_select.bee_dashcam_exposure_profile")
-          ),
+          "auto_day_night": is_state("input_boolean.bee_dashcam_auto_day_night", "on"),
+          "exposure_profile": states("input_select.bee_dashcam_exposure_profile"),
           "exposure_comp": states("input_number.bee_dashcam_exposure_comp") | int(0),
-          "thermal_guard_enabled": is_state("input_boolean.bee_dashcam_thermal_guard", "on")
+          "thermal_guard_enabled": is_state("input_boolean.bee_dashcam_thermal_guard", "on"),
+          "onvif_events_enabled": is_state("input_boolean.bee_dashcam_onvif_events", "on"),
+          "imu_trigger_enabled": is_state("input_boolean.bee_dashcam_imu_trigger", "on"),
+          "imu_threshold_g": states("input_number.bee_dashcam_imu_threshold_g") | float(0.65),
+          "event_hold_s": states("input_number.bee_dashcam_event_hold_s") | int(15)
         } | tojson
       }}
 
@@ -476,6 +529,13 @@ template:
         state: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'thermal_throttled', true) }}"
         availability: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) }}"
 
+      - name: Bee Dashcam Motion
+        unique_id: bee_dashcam_motion
+        device_class: motion
+        icon: mdi:motion-sensor
+        state: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'motion_active', true) }}"
+        availability: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) }}"
+
   - sensor:
       - name: Bee Dashcam Config Sync
         unique_id: bee_dashcam_config_sync
@@ -503,8 +563,13 @@ template:
               states('input_select.bee_dashcam_osd_bg_style') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_bg_style'),
               states('input_text.bee_dashcam_timezone') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_timezone'),
               states('input_select.bee_dashcam_speed_unit') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_speed_unit'),
+              is_state('input_boolean.bee_dashcam_auto_day_night', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_auto_day_night') == true),
               (states('input_number.bee_dashcam_exposure_comp') | int(-9)) == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_exposure_comp') | int(-8)),
-              is_state('input_boolean.bee_dashcam_thermal_guard', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_thermal_guard_enabled') == true)
+              is_state('input_boolean.bee_dashcam_thermal_guard', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_thermal_guard_enabled') == true),
+              is_state('input_boolean.bee_dashcam_onvif_events', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_onvif_events_enabled') == true),
+              is_state('input_boolean.bee_dashcam_imu_trigger', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_imu_trigger_enabled') == true),
+              ((states('input_number.bee_dashcam_imu_threshold_g') | float(-1)) - (state_attr('sensor.bee_dashcam_telemetry', 'cfg_imu_threshold_g') | float(-2))) | abs < 0.01,
+              (states('input_number.bee_dashcam_event_hold_s') | int(-1)) == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_event_hold_s') | int(-2))
             ] %}
             {{ 'Synced ✓' if false not in checks else 'Out of Sync' }}
           {% endif %}
@@ -534,8 +599,13 @@ template:
                 ('osd_bg_style', states('input_select.bee_dashcam_osd_bg_style') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_bg_style')),
                 ('timezone', states('input_text.bee_dashcam_timezone') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_timezone')),
                 ('speed_unit', states('input_select.bee_dashcam_speed_unit') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_speed_unit')),
+                ('auto_day_night', is_state('input_boolean.bee_dashcam_auto_day_night', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_auto_day_night') == true)),
                 ('exposure_comp', (states('input_number.bee_dashcam_exposure_comp') | int(-9)) == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_exposure_comp') | int(-8))),
-                ('thermal_guard', is_state('input_boolean.bee_dashcam_thermal_guard', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_thermal_guard_enabled') == true))
+                ('thermal_guard', is_state('input_boolean.bee_dashcam_thermal_guard', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_thermal_guard_enabled') == true)),
+                ('onvif_events', is_state('input_boolean.bee_dashcam_onvif_events', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_onvif_events_enabled') == true)),
+                ('imu_trigger', is_state('input_boolean.bee_dashcam_imu_trigger', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_imu_trigger_enabled') == true)),
+                ('imu_threshold_g', ((states('input_number.bee_dashcam_imu_threshold_g') | float(-1)) - (state_attr('sensor.bee_dashcam_telemetry', 'cfg_imu_threshold_g') | float(-2))) | abs < 0.01),
+                ('event_hold_s', (states('input_number.bee_dashcam_event_hold_s') | int(-1)) == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_event_hold_s') | int(-2)))
               ] %}
               {{ pairs | rejectattr(1) | map(attribute=0) | list }}
             {% endif %}
@@ -577,6 +647,28 @@ template:
         availability: >-
           {{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true)
              and state_attr('sensor.bee_dashcam_telemetry', 'disk_free_gb') is number }}
+
+      - name: Bee Dashcam IMU Peak G
+        unique_id: bee_dashcam_imu_peak_g
+        unit_of_measurement: g
+        state_class: measurement
+        icon: mdi:axis-arrow
+        state: "{{ state_attr('sensor.bee_dashcam_telemetry', 'imu_peak_g') }}"
+        availability: >-
+          {{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true)
+             and is_state_attr('sensor.bee_dashcam_telemetry', 'imu_available', true) }}
+
+      - name: Bee Dashcam ONVIF Events
+        unique_id: bee_dashcam_onvif_events
+        state_class: total_increasing
+        icon: mdi:bell-ring-outline
+        state: "{{ state_attr('sensor.bee_dashcam_telemetry', 'event_count') | default(0, true) }}"
+        attributes:
+          last_reason: "{{ state_attr('sensor.bee_dashcam_telemetry', 'last_event_reason') | default('', true) }}"
+          onvif_subscribers: "{{ state_attr('sensor.bee_dashcam_telemetry', 'onvif_subscribers') | default(0, true) }}"
+          active_exposure: "{{ state_attr('sensor.bee_dashcam_telemetry', 'active_exposure_profile') | default('day', true) }}"
+          solar_elevation_deg: "{{ state_attr('sensor.bee_dashcam_telemetry', 'solar_elevation_deg') }}"
+        availability: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) }}"
 
       - name: Bee Dashcam Bitrate
         unique_id: bee_dashcam_bitrate
@@ -669,6 +761,33 @@ template:
           {{ latest if latest else 'Not checked yet' }}
         availability: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) }}"
 
+      - name: Bee Dashcam ONVIF Info
+        unique_id: bee_dashcam_onvif_info
+        icon: mdi:cctv
+        state: >-
+          {% if is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) %}
+            {{ state_attr('sensor.bee_dashcam_telemetry', 'onvif_address') | default('Unavailable', true) }}
+          {% else %}
+            Offline
+          {% endif %}
+        attributes:
+          ip: "{{ state_attr('sensor.bee_dashcam_telemetry', 'onvif_ip') | default('', true) }}"
+          port: "{{ state_attr('sensor.bee_dashcam_telemetry', 'onvif_port') | default(8080, true) }}"
+          port_80_enabled: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'onvif_port_80_enabled', true) }}"
+          username: "{{ state_attr('sensor.bee_dashcam_telemetry', 'onvif_user') | default('', true) }}"
+          password_display: >-
+            {% set pw = state_attr('sensor.bee_dashcam_telemetry', 'onvif_pass') | default('', true) %}
+            {% if not pw %}
+              Unavailable
+            {% elif is_state('input_boolean.bee_dashcam_show_onvif_pass', 'on') %}
+              {{ pw }}
+            {% else %}
+              •••••••• (toggle Reveal ONVIF Password)
+            {% endif %}
+          rtsp_main_url: "{{ state_attr('sensor.bee_dashcam_telemetry', 'rtsp_main_url') | default('', true) }}"
+          rtsp_sub_url: "{{ state_attr('sensor.bee_dashcam_telemetry', 'rtsp_sub_url') | default('', true) }}"
+        availability: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) }}"
+
   - image:
       - name: Bee Dashcam Snapshot
         unique_id: bee_dashcam_snapshot
@@ -740,6 +859,20 @@ automation:
         target:
           entity_id: input_boolean.bee_dashcam_safety_unlock
 
+  - id: bee_dashcam_hide_onvif_pass
+    alias: Bee Dashcam Auto-Hide ONVIF Password
+    description: Re-mask the ONVIF password automatically 60 seconds after reveal.
+    mode: restart
+    triggers:
+      - trigger: state
+        entity_id: input_boolean.bee_dashcam_show_onvif_pass
+        to: "on"
+        for: "00:01:00"
+    actions:
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.bee_dashcam_show_onvif_pass
+
   - id: bee_dashcam_push_settings_on_change
     alias: Bee Dashcam Push Settings On Change
     description: Push helper OSD, video, timezone, units, and exposure settings when changed while online.
@@ -761,6 +894,8 @@ automation:
           - input_number.bee_dashcam_fps
           - input_number.bee_dashcam_bitrate_kbps
           - input_number.bee_dashcam_exposure_comp
+          - input_number.bee_dashcam_imu_threshold_g
+          - input_number.bee_dashcam_event_hold_s
           - input_boolean.bee_dashcam_osd_enabled
           - input_boolean.bee_dashcam_osd_datetime
           - input_boolean.bee_dashcam_osd_24h
@@ -771,6 +906,8 @@ automation:
           - input_boolean.bee_dashcam_osd_speed_alert
           - input_boolean.bee_dashcam_auto_day_night
           - input_boolean.bee_dashcam_thermal_guard
+          - input_boolean.bee_dashcam_onvif_events
+          - input_boolean.bee_dashcam_imu_trigger
     conditions:
       - condition: state
         entity_id: binary_sensor.bee_dashcam_online
@@ -799,26 +936,6 @@ automation:
       - action: homeassistant.update_entity
         target:
           entity_id: sensor.bee_dashcam_telemetry
-
-  - id: bee_dashcam_auto_day_night_exposure
-    alias: Bee Dashcam Auto Day/Night Exposure
-    description: Update Bee camera Day/Night exposure profile automatically at sunrise and sunset.
-    mode: single
-    triggers:
-      - trigger: state
-        entity_id: sun.sun
-        to:
-          - above_horizon
-          - below_horizon
-    conditions:
-      - condition: state
-        entity_id: input_boolean.bee_dashcam_auto_day_night
-        state: "on"
-      - condition: state
-        entity_id: binary_sensor.bee_dashcam_online
-        state: "on"
-    actions:
-      - action: rest_command.bee_dashcam_push_config
 
   - id: bee_dashcam_wifi_scan_handler
     alias: Bee Dashcam Wi-Fi Scan & Populate List
@@ -1043,6 +1160,12 @@ automation:
               - action: input_number.set_value
                 target: { entity_id: input_number.bee_dashcam_exposure_comp }
                 data: { value: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_exposure_comp') | int(0) }}" }
+              - action: input_number.set_value
+                target: { entity_id: input_number.bee_dashcam_imu_threshold_g }
+                data: { value: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_imu_threshold_g') | float(0.65) }}" }
+              - action: input_number.set_value
+                target: { entity_id: input_number.bee_dashcam_event_hold_s }
+                data: { value: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_event_hold_s') | int(15) }}" }
               - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_enabled') else 'turn_off' }}"
                 target: { entity_id: input_boolean.bee_dashcam_osd_enabled }
               - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_show_datetime') else 'turn_off' }}"
@@ -1059,8 +1182,14 @@ automation:
                 target: { entity_id: input_boolean.bee_dashcam_osd_coords }
               - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_speed_alert') else 'turn_off' }}"
                 target: { entity_id: input_boolean.bee_dashcam_osd_speed_alert }
+              - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_auto_day_night') else 'turn_off' }}"
+                target: { entity_id: input_boolean.bee_dashcam_auto_day_night }
               - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_thermal_guard_enabled') else 'turn_off' }}"
                 target: { entity_id: input_boolean.bee_dashcam_thermal_guard }
+              - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_onvif_events_enabled') else 'turn_off' }}"
+                target: { entity_id: input_boolean.bee_dashcam_onvif_events }
+              - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_imu_trigger_enabled') else 'turn_off' }}"
+                target: { entity_id: input_boolean.bee_dashcam_imu_trigger }
           - conditions:
               - condition: trigger
                 id: check_maps

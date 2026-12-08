@@ -191,6 +191,14 @@ views:
                 name: Exposure Comp (EV)
               - entity: input_boolean.bee_dashcam_thermal_guard
                 name: Thermal Auto-Throttle (82 °C)
+              - entity: input_boolean.bee_dashcam_onvif_events
+                name: ONVIF Motion Events
+              - entity: input_boolean.bee_dashcam_imu_trigger
+                name: IMU G-Force Trigger
+              - entity: input_number.bee_dashcam_imu_threshold_g
+                name: IMU Threshold (g)
+              - entity: input_number.bee_dashcam_event_hold_s
+                name: Event Hold (s)
 
       - type: grid
         title: Network, Wi-Fi Scanner & Fail-Safe Switcher
@@ -228,6 +236,35 @@ views:
                 name: Unlock Destructive Actions (60s)
               - entity: input_button.bee_dashcam_apply_wifi
                 name: Apply Wi-Fi (Auto-Rollback)
+
+      - type: grid
+        title: NVR / UniFi Protect Adoption
+        column_span: 2
+        columns: 1
+        cards:
+          - type: entities
+            show_header_toggle: false
+            entities:
+              - entity: sensor.bee_dashcam_onvif_info
+                name: ONVIF IP:Port
+              - type: attribute
+                entity: sensor.bee_dashcam_onvif_info
+                attribute: username
+                name: ONVIF Username
+              - type: attribute
+                entity: sensor.bee_dashcam_onvif_info
+                attribute: password_display
+                name: ONVIF Password
+              - entity: input_boolean.bee_dashcam_show_onvif_pass
+                name: Reveal ONVIF Password (60s)
+              - type: attribute
+                entity: sensor.bee_dashcam_onvif_info
+                attribute: rtsp_main_url
+                name: RTSP Main Stream
+              - type: attribute
+                entity: sensor.bee_dashcam_onvif_info
+                attribute: rtsp_sub_url
+                name: RTSP Sub Stream
 
       - type: grid
         title: Offline Road & Speed Maps
@@ -278,6 +315,12 @@ views:
                 name: Last Bee Confirmation
               - entity: binary_sensor.bee_dashcam_thermal_throttled
                 name: Thermal Throttle Active
+              - entity: binary_sensor.bee_dashcam_motion
+                name: ONVIF Motion Alarm
+              - entity: sensor.bee_dashcam_imu_peak_g
+                name: IMU Peak G-Force
+              - entity: sensor.bee_dashcam_onvif_events
+                name: Autonomous Events Sent
               - entity: sensor.bee_dashcam_disk_free
                 name: Storage Free (GB)
               - entity: sensor.bee_dashcam_street

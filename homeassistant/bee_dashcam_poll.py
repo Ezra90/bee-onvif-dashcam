@@ -122,6 +122,8 @@ def main() -> int:
     map_meta = telem.get("map") or {}
     map_upd = data.get("map_update") or {}
     wifi = data.get("wifi") or {}
+    events = data.get("events") or {}
+    onvif = data.get("onvif") or {}
     last_act = data.get("last_action") or {}
     scan_list = wifi.get("scan_results") or []
     scan_options = [str(item.get("label")) for item in scan_list if isinstance(item, dict) and item.get("label")]
@@ -142,6 +144,8 @@ def main() -> int:
         "sub_fps": stream.get("sub_fps"),
         "bitrate_mbps": stream.get("bitrate_mbps"),
         "thermal_throttled": bool(stream.get("thermal_throttled", False)),
+        "solar_elevation_deg": stream.get("solar_elevation_deg"),
+        "active_exposure_profile": stream.get("active_exposure_profile", cfg.get("exposure_profile", "day")),
         "restarts": stream.get("restarts"),
         "last_error": stream.get("last_error", ""),
         "soc_temp_c": data.get("soc_temp_c"),
@@ -169,8 +173,30 @@ def main() -> int:
         "cfg_orientation": cfg.get("orientation", "normal"),
         "cfg_timezone": cfg.get("timezone", "UTC"),
         "cfg_speed_unit": cfg.get("speed_unit", "km/h"),
+        "cfg_auto_day_night": bool(cfg.get("auto_day_night", True)),
         "cfg_exposure_comp": cfg.get("exposure_comp", 0),
         "cfg_thermal_guard_enabled": bool(cfg.get("thermal_guard_enabled", True)),
+        "cfg_onvif_events_enabled": bool(cfg.get("onvif_events_enabled", True)),
+        "cfg_imu_trigger_enabled": bool(cfg.get("imu_trigger_enabled", True)),
+        "cfg_imu_threshold_g": cfg.get("imu_threshold_g", 0.65),
+        "cfg_event_hold_s": cfg.get("event_hold_s", 15),
+        # ONVIF event & IMU detector telemetry
+        "motion_active": bool(events.get("motion_active", False)),
+        "imu_available": bool(events.get("imu_available", False)),
+        "imu_current_g": events.get("current_g", 0.0),
+        "imu_peak_g": events.get("peak_g", 0.0),
+        "event_count": events.get("event_count", 0),
+        "last_event_reason": events.get("last_event_reason", ""),
+        "onvif_subscribers": events.get("onvif_subscribers", 0),
+        # Auto-pulled NVR / ONVIF adoption details
+        "onvif_user": onvif.get("user", ""),
+        "onvif_pass": onvif.get("pass", ""),
+        "onvif_ip": onvif.get("ip", ""),
+        "onvif_port": onvif.get("port", 8080),
+        "onvif_port_80_enabled": bool(onvif.get("port_80_enabled", True)),
+        "onvif_address": onvif.get("address", ""),
+        "rtsp_main_url": onvif.get("rtsp_main", ""),
+        "rtsp_sub_url": onvif.get("rtsp_sub", ""),
         "gnss_fix": bool(telem.get("gnss_fix", False)),
         "satellites_used": telem.get("satellites_used", 0),
         "speed_kmh": telem.get("speed_kmh"),

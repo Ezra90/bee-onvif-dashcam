@@ -35,6 +35,7 @@ import numpy as np
 
 from bee_osd import OsdEngine, stamp_nv12
 from config_store import ConfigStore
+from event_engine import compute_solar_elevation_deg, solar_exposure_profile
 
 SNAPSHOT_PATH = "/dev/shm/bee_latest_snapshot.jpg" if os.path.isdir("/dev/shm") else "/tmp/bee_latest_snapshot.jpg"
 
@@ -163,6 +164,8 @@ class BeeStreamer:
             "sub_fps": 0.0,
             "bitrate_mbps": 0.0,
             "thermal_throttled": False,
+            "solar_elevation_deg": None,
+            "active_exposure_profile": "day",
             "restarts": 0,
             "last_error": "",
         }
@@ -170,6 +173,45 @@ class BeeStreamer:
         self._hot_since = 0.0
         self._cool_since = 0.0
         self._last_thermal_check = 0.0
+        self._last_exp_check = 0.0
+        self._last_latlon: Optional[Tuple[float, float]] = None
+        self._auto_prof: Optional[str] = None
+
+    def _check_auto_exposure(self, now_t: float) -> None:
+        """Update Day/Night exposure autonomously from live GNSS coordinates + UTC."""
+        if now_t - self._last_exp_check < 30.0:
+            return
+        self._last_exp_check = now_t
+
+        telem = self.osd_engine.get_telemetry()
+        lat = telem.get("lat")
+        lon = telem.get("lon")
+        if telem.get("gnss_fix") and isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+            self._last_latlon = (float(lat), float(lon))
+
+        cfg = self.config_store.get()
+        manual_prof = str(cfg.get("exposure_profile", "day"))
+        if not bool(cfg.get("auto_day_night", True)):
+            self._auto_prof = None
+            with self._stats_lock:
+                cur_prof = self._stats.get("active_exposure_profile")
+                self._stats["active_exposure_profile"] = manual_prof
+            if cur_prof != manual_prof:
+                self.apply_exposure(profile=manual_prof)
+            return
+
+        if self._last_latlon is None:
+            return
+        utc_ep = self.osd_engine.get_utc_epoch(now_t)
+        elev = compute_solar_elevation_deg(self._last_latlon[0], self._last_latlon[1], epoch_s=utc_ep)
+        solar_prof = solar_exposure_profile(self._last_latlon[0], self._last_latlon[1], epoch_s=utc_ep)
+        changed = solar_prof != self._auto_prof
+        self._auto_prof = solar_prof
+        with self._stats_lock:
+            self._stats["solar_elevation_deg"] = elev
+            self._stats["active_exposure_profile"] = solar_prof
+        if changed:
+            self.apply_exposure(profile=solar_prof)
 
     def _read_soc_temp_c(self) -> Optional[float]:
         try:
@@ -245,8 +287,15 @@ class BeeStreamer:
     def apply_exposure(self, profile: Optional[str] = None, comp: Optional[int] = None) -> None:
         """Push live Day/Night exposure compensation to DepthAI without interrupting video."""
         cfg = self.config_store.get()
-        prof = profile if profile is not None else str(cfg.get("exposure_profile", "day"))
+        if profile is not None:
+            prof = profile
+        elif bool(cfg.get("auto_day_night", True)) and self._auto_prof is not None:
+            prof = self._auto_prof
+        else:
+            prof = str(cfg.get("exposure_profile", "day"))
         ev = int(comp if comp is not None else cfg.get("exposure_comp", 0))
+        with self._stats_lock:
+            self._stats["active_exposure_profile"] = prof
         with self._ctrl_lock:
             q = self._q_ctrl
         if q is None:
@@ -555,6 +604,7 @@ class BeeStreamer:
                         win_sub_frames += 1
 
                     now_t = time.monotonic()
+                    self._check_auto_exposure(now_t)
                     if self._check_thermal_guard(now_t):
                         self._reload_evt.set()
                         break

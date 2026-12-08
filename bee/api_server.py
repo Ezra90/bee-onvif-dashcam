@@ -77,11 +77,15 @@ class ApiServer:
         osd_engine: OsdEngine,
         streamer: BeeStreamer,
         wifi_mgr: WifiManager,
+        event_engine: Optional[Any] = None,
+        onvif_server: Optional[Any] = None,
     ) -> None:
         self.config_store = config_store
         self.osd_engine = osd_engine
         self.streamer = streamer
         self.wifi_mgr = wifi_mgr
+        self.event_engine = event_engine
+        self.onvif_server = onvif_server
         self._server = None
         self._thread: Optional[threading.Thread] = None
 
@@ -150,6 +154,27 @@ class ApiServer:
             telem = parent.osd_engine.get_telemetry()
             stream = parent.streamer.get_stats()
             wifi = parent.wifi_mgr.get_status()
+            events: Dict[str, Any] = (
+                parent.event_engine.get_status()
+                if parent.event_engine is not None
+                else {"motion_active": False, "imu_available": False, "event_count": 0}
+            )
+            events["onvif_subscribers"] = (
+                parent.onvif_server.get_subscriber_count() if parent.onvif_server is not None else 0
+            )
+            cur_ip = wifi.get("ip") or (parent.onvif_server._current_ip() if parent.onvif_server is not None else "")
+            onvif_port = int(cfg.get("onvif_port", 8080))
+            rtsp_port = int(cfg.get("rtsp_port", 8554))
+            onvif_info = {
+                "user": str(cfg.get("onvif_user", "protect")),
+                "pass": str(cfg.get("onvif_pass", "")),
+                "ip": cur_ip,
+                "port": onvif_port,
+                "port_80_enabled": bool(cfg.get("onvif_enable_port_80", True)),
+                "address": f"{cur_ip}:{onvif_port}" if cur_ip else "",
+                "rtsp_main": f"rtsp://{cur_ip}:{rtsp_port}/main" if cur_ip else "",
+                "rtsp_sub": f"rtsp://{cur_ip}:{rtsp_port}/sub" if cur_ip else "",
+            }
             with parent._map_lock:
                 map_job = dict(parent._map_state)
             with parent._action_lock:
@@ -166,6 +191,8 @@ class ApiServer:
                 "stream": stream,
                 "telemetry": telem,
                 "wifi": wifi,
+                "events": events,
+                "onvif": onvif_info,
                 "map_update": map_job,
             })
 
@@ -191,7 +218,11 @@ class ApiServer:
             if needs_reload:
                 parent.streamer.request_reload()
                 ack = parent._record_action(f"Config saved ({cfg_hash}) — reloading stream")
-            elif prev.get("exposure_profile") != updated.get("exposure_profile") or prev.get("exposure_comp") != updated.get("exposure_comp"):
+            elif (
+                prev.get("exposure_profile") != updated.get("exposure_profile")
+                or prev.get("exposure_comp") != updated.get("exposure_comp")
+                or prev.get("auto_day_night") != updated.get("auto_day_night")
+            ):
                 parent.streamer.apply_exposure()
                 ack = parent._record_action(f"Config & exposure saved ({cfg_hash})")
             else:
@@ -276,6 +307,17 @@ class ApiServer:
             t.start()
             ack = parent._record_action(f"Map build started ({region})")
             return jsonify({"ok": True, "started": True, "region": region, "last_action": ack})
+
+        @app.route("/events/test", methods=["POST"])
+        def trigger_test_event() -> Response:
+            if parent.event_engine is None:
+                return jsonify({"ok": False, "error": "event engine unavailable"}), 503
+            st = parent.event_engine.trigger_event("api_test")
+            st["onvif_subscribers"] = (
+                parent.onvif_server.get_subscriber_count() if parent.onvif_server is not None else 0
+            )
+            ack = parent._record_action("ONVIF test motion alarm triggered")
+            return jsonify({"ok": True, "events": st, "last_action": ack})
 
         @app.route("/action/restart_stream", methods=["POST"])
         def restart_stream() -> Response:

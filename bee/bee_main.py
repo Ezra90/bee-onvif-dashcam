@@ -18,6 +18,7 @@ from api_server import ApiServer
 from bee_osd import OsdEngine
 from bee_streamer import BeeStreamer
 from config_store import ConfigStore
+from event_engine import EventEngine
 from onvif_server import OnvifServer
 from wifi_manager import WifiManager
 
@@ -75,10 +76,11 @@ def main() -> int:
     stop_evt = threading.Event()
     cfg_store = ConfigStore()
     osd_engine = OsdEngine()
+    event_engine = EventEngine(cfg_store)
     streamer = BeeStreamer(cfg_store, osd_engine)
     wifi_mgr = WifiManager()
-    onvif = OnvifServer(cfg_store, streamer.get_dims)
-    api = ApiServer(cfg_store, osd_engine, streamer, wifi_mgr)
+    onvif = OnvifServer(cfg_store, streamer.get_dims, event_engine=event_engine)
+    api = ApiServer(cfg_store, osd_engine, streamer, wifi_mgr, event_engine=event_engine, onvif_server=onvif)
 
     def _handle_sig(_signum: int, _frame: object) -> None:
         stop_evt.set()
@@ -88,6 +90,7 @@ def main() -> int:
 
     streamer.start()
     wifi_mgr.start_watchdog()
+    event_engine.start()
     onvif.start()
     api.start()
 
@@ -99,6 +102,7 @@ def main() -> int:
 
     api.stop()
     onvif.stop()
+    event_engine.stop()
     wifi_mgr.stop_watchdog()
     streamer.stop()
     return 0

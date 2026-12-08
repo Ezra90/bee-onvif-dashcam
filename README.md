@@ -21,12 +21,14 @@ This project replaces the stock cloud upload daemons with a lightweight local st
 ```mermaid
 flowchart LR
   CAM["IMX412 + CAM_B/C FSYNC\n(DepthAI VPU)"] -->|NV12 Raw Frame| OSD["bee_osd.py\nUniFi Pill Overlay"]
-  GPS["hivemapper-data-logger\n(/data/recording/gps/latest.log)"] --> OSD
+  GPS["hivemapper-data-logger\n(GNSS + SPI IMU via Redis)"] --> OSD
+  GPS --> EVT["event_engine.py\nG-Force Alarms & Solar AE"]
   DB["Offline SQLite Grid\n(/data/bee-onvif/roads.db)"] --> OSD
   OSD -->|XLink H.264 Enc + 640x360 Sub| MTX["MediaMTX\nRTSP TCP :8554 (/main, /sub)"]
-  MTX --> ONVIF["ONVIF Profile S + WS-Discovery\n(:80 & :8080, /snapshot.jpg)"]
-  ONVIF --> NVR["UniFi Protect / Frigate / NVR\n(Local MicroSD / NVR Storage)"]
-  HA["Home Assistant\n(bee_dashcam.yaml)"] -->|X-Bee-Token :8085| API["api_server.py\nConfig, Wi-Fi Rollback, Maps"]
+  EVT --> ONVIF
+  MTX --> ONVIF["ONVIF Profile S + PullPoint Events\n(:80 & :8080, /snapshot.jpg)"]
+  ONVIF --> NVR["UniFi Protect / Frigate / NVR\n(Local or WireGuard / Teleport VPN)"]
+  HA["Home Assistant (Optional)\n(bee_dashcam.yaml)"] -->|X-Bee-Token :8085| API["api_server.py\nConfig, Adoption Info, Wi-Fi, Maps"]
   API --> OSD
 ```
 
@@ -34,17 +36,20 @@ flowchart LR
 
 ## Features
 
-- **Local ONVIF Profile S & RTSP:** Dual-port ONVIF HTTP (`:80` + `:8080`), WS-Discovery (UDP `:3702`), WS-Security (`PasswordDigest` & `PasswordText`), HTTP Digest & Basic auth, plus MediaMTX RTSP TCP (`/main` + `/sub` 640×360).
+- **Local & Remote-VPN ONVIF Profile S + PullPoint Motion Events:** Dual-port ONVIF HTTP (`:80` + `:8080`), WS-Discovery (UDP `:3702`), WS-Security (`PasswordDigest` & `PasswordText`), HTTP Digest & Basic auth, plus MediaMTX RTSP TCP (`/main` + `/sub` 640×360). Works over routed cellular/WireGuard/UniFi Teleport VPN tunnels for remote NVR adoption.
+- **100% Standalone Zero-HA Operation:**
+  - **Autonomous SPI IMU G-Force Events (`event_engine.py`):** Decodes `ImuData` protobuf frames from localhost Redis, learns any windshield mount angle adaptively, and emits standard ONVIF `MotionAlarm` & `CellMotionDetector/Motion` PullPoint notifications on braking/cornering/impact spikes (`>= 0.65g` configurable).
+  - **Autonomous GPS Solar Day/Night Exposure:** Computes live solar elevation angle directly from GNSS coordinates + UTC (using u-blox GNSS UTC even before NTP sync) so Day/Night EV compensation switches cleanly anywhere offline.
 - **UniFi-Style Translucent OSD:** Anti-aliased `LiberationSans-Bold` text inside a rounded dark translucent pill with live **date/time** (IANA or `UTC±` timezone, with automatic u-blox **GNSS UTC fallback** if cold-booting offline without NTP), **camera label**, **GPS speed + posted speed limit** (`km/h` or `mph`, with optional **Speeding Highlight** tinting >5 over), **nearest road + suburb/town**, and **GPS coordinates**. Tunnel/underground safe (`-- km/h` + `No GPS signal` when GNSS goes stale >3s).
-- **100% Offline Road & Speed-Limit Database:** Compiles Geofabrik OpenStreetMap GeoPackages (`.gpkg.zip`) directly on the Bee into a compact spatial grid SQLite DB (`~40 MB` for one state, `~250–300 MB` country-scale) with `<20 ms` lookup latency and presets for AU, NZ, UK, US states, EU, and Canada (plus custom Geofabrik regions).
-- **Home Assistant Integration & Zero-HACS Dashboard:**
+- **100% Offline Road & Speed-Limit Database:** Compiles Geofabrik OpenStreetMap GeoPackages (`.gpkg.zip`) directly on the Bee into a compact spatial grid SQLite DB (`~40 MB` for one state, `~206 MB` for all of Australia / 1.43M roads) with `<20 ms` lookup latency and presets for AU, NZ, UK, US states, EU, and Canada (plus custom Geofabrik regions).
+- **Home Assistant Integration & Zero-HACS Dashboard (Optional Control Plane):**
   - Ignition-aware polling script (`bee_dashcam_poll.py`) that emits clean JSON (`Ignition Off`) without log spam when parked, plus automatic `?u=` snapshot cache-busting.
+  - **Auto-Pulled NVR / UniFi Protect Adoption Card:** Automatically fetches and displays ONVIF `IP:Port`, `Username`, a **60s auto-hiding `Reveal ONVIF Password`** toggle, and `rtsp://` main/sub URLs right after install.
   - Dynamic **Device IP** input in the UI (follow DHCP/static IP changes with zero HA restart).
   - **Live Wi-Fi Scanner & Fail-Safe Switcher:** Non-disruptive `wpa_cli` SSID scan in HA (flags `WPA2/WPA3!` transition APs), promotes the new SSID to primary (`priority=10`), demotes the active SSID to secondary (`priority=5`), clears the password field, and runs a **45-second connectivity watchdog** on the Bee with automatic rollback & HA confirmation notification.
   - **Config Checksum & Sync Verification:** Computes an 8-char SHA-256 `config_hash` on the Bee, echoes active config back to Home Assistant (`Synced ✓` / `Pending Sync (Parked)` / `Out of Sync` with mismatched field list), provides **Force Sync to Bee** / **Pull Settings From Bee**, and gates **Apply Wi-Fi** & **Reboot** behind a **60s auto-relocking Safety Guard**.
   - **Mount & Style Flexibility:** Live `rotate_180` camera flip for upside-down mounts and selectable **OSD Pill Style** (`translucent` / `solid` / `minimal`).
   - **Embedded Reliability & Flash Protection:** Zero-copy NV12 OSD stamping, RAM-backed (`/dev/shm`) async JPEG snapshots (zero eMMC wear), automatic 7-day cleanup of legacy `/data/recording/` archives, 82 °C onboard thermal auto-throttle, 90s Wi-Fi recovery watchdog, and resumable Geofabrik download caching.
-  - Auto **Day/Night exposure compensation** driven by Home Assistant `sun.sun`.
   - Helper edits made while the vehicle is off auto-sync on the next ignition boot.
 
 ---
@@ -92,7 +97,7 @@ In **UniFi Protect → Settings → System → Discover / Add Third-Party Camera
 
 ### 3. Home Assistant Setup
 1. Copy `homeassistant/bee_dashcam_poll.py` to `/config/bee_dashcam_poll.py`.
-2. Copy `homeassistant/packages/bee_dashcam.yaml` to `/config/packages/bee_dashcam.yaml` (ensure `configuration.yaml` has `packages: !include_dir_named packages` and `frontend:` / `sun:`).
+2. Copy `homeassistant/packages/bee_dashcam.yaml` to `/config/packages/bee_dashcam.yaml` (ensure `configuration.yaml` has `packages: !include_dir_named packages` and `frontend:`).
 3. Add the values from `homeassistant/secrets.yaml.example` to `/config/secrets.yaml`:
    ```yaml
    bee_dashcam_api_token: "your-generated-token"

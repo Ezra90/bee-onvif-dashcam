@@ -31,6 +31,7 @@ import secrets
 import socket
 import socketserver
 import struct
+import subprocess
 import threading
 import uuid
 import xml.etree.ElementTree as ET
@@ -53,18 +54,42 @@ def _find_first_text(root: ET.Element, target: str) -> Optional[str]:
     return None
 
 
-def _soap_envelope(body_xml: str) -> bytes:
+def _soap_envelope(body_xml: str, header_xml: str = "") -> bytes:
+    hdr = f"<s:Header>{header_xml}</s:Header>" if header_xml else ""
     xml = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
         'xmlns:tds="http://www.onvif.org/ver10/device/wsdl" '
         'xmlns:trt="http://www.onvif.org/ver10/media/wsdl" '
+        'xmlns:tev="http://www.onvif.org/ver10/events/wsdl" '
+        'xmlns:wsnt="http://docs.oasis-open.org/wsn/b-2" '
+        'xmlns:wstop="http://docs.oasis-open.org/wsn/t-1" '
+        'xmlns:wsa="http://www.w3.org/2005/08/addressing" '
+        'xmlns:tns1="http://www.onvif.org/ver10/topics" '
         'xmlns:tt="http://www.onvif.org/ver10/schema" '
         'xmlns:ter="http://www.onvif.org/ver10/error">'
-        f"<s:Body>{body_xml}</s:Body>"
+        f"{hdr}<s:Body>{body_xml}</s:Body>"
         "</s:Envelope>"
     )
     return xml.encode("utf-8")
+
+
+def _iso_utc(ts: Optional[float] = None) -> str:
+    t = ts if ts is not None else datetime.datetime.now(datetime.timezone.utc).timestamp()
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_duration(val: Optional[str], default_s: float = 5.0) -> float:
+    """Parse basic ISO-8601 `PT...` duration strings into seconds."""
+    s = (val or "").strip().upper()
+    m = re.match(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$", s)
+    if not m or not any(m.groups()):
+        return default_s
+    hrs = float(m.group(1) or 0.0)
+    mins = float(m.group(2) or 0.0)
+    secs = float(m.group(3) or 0.0)
+    total = hrs * 3600.0 + mins * 60.0 + secs
+    return total if total > 0.0 else default_s
 
 
 def _soap_fault(reason: str) -> bytes:
@@ -80,8 +105,13 @@ def _soap_fault(reason: str) -> bytes:
 
 def _get_host_ip() -> str:
     try:
-        out = os.popen("ip -4 -o addr show dev wlp1s0f1").read()
-        m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out)
+        res = subprocess.run(
+            ["ip", "-4", "-o", "addr", "show", "dev", "wlp1s0f1"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", res.stdout or "")
         if m:
             return m.group(1)
     except Exception:
@@ -113,11 +143,17 @@ class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 class OnvifServer:
-    """Hosts ONVIF Device & Media SOAP services, /snapshot.jpg, and WS-Discovery."""
+    """Hosts ONVIF Device, Media & PullPoint Event SOAP services, /snapshot.jpg, and WS-Discovery."""
 
-    def __init__(self, config_store: ConfigStore, get_dims_fn: Callable[[], Tuple[int, int]]) -> None:
+    def __init__(
+        self,
+        config_store: ConfigStore,
+        get_dims_fn: Callable[[], Tuple[int, int]],
+        event_engine: Optional[Any] = None,
+    ) -> None:
         self.config_store = config_store
         self.get_dims_fn = get_dims_fn
+        self.event_engine = event_engine
         self.host_ip = _get_host_ip()
         self.mac_addr = _get_mac_addr()
         self.device_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"bee-onvif-{self.mac_addr}"))
@@ -127,6 +163,17 @@ class OnvifServer:
         self._wsd_thread: Optional[threading.Thread] = None
         self._stop_evt = threading.Event()
         self._primary_port = 8080
+        self._subs_lock = threading.Lock()
+        self._subs: Dict[str, Dict[str, Any]] = {}
+
+    def get_subscriber_count(self) -> int:
+        """Return count of active non-expired ONVIF PullPoint event subscriptions."""
+        now_t = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        with self._subs_lock:
+            expired = [sid for sid, meta in self._subs.items() if meta.get("expires_at", 0.0) <= now_t]
+            for sid in expired:
+                self._subs.pop(sid, None)
+            return len(self._subs)
 
     def start(self) -> None:
         """Bind ONVIF HTTP servers (:8080 and optionally :80) and WS-Discovery listener."""
@@ -189,8 +236,9 @@ class OnvifServer:
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 raw_body = self.rfile.read(length) if length > 0 else b""
+                req_path = self.path.split("?", 1)[0]
                 status, resp_bytes = parent._handle_soap(
-                    self.headers, raw_body, self.headers.get("Host"), listen_port
+                    self.headers, raw_body, self.headers.get("Host"), listen_port, req_path
                 )
                 self.send_response(status)
                 if status == 401:
@@ -301,7 +349,12 @@ class OnvifServer:
         return self.host_ip
 
     def _handle_soap(
-        self, headers: Any, raw_body: bytes, host_hdr: Optional[str], listen_port: int
+        self,
+        headers: Any,
+        raw_body: bytes,
+        host_hdr: Optional[str],
+        listen_port: int,
+        request_path: str = "/onvif/device_service",
     ) -> Tuple[int, bytes]:
         try:
             root = ET.fromstring(raw_body)
@@ -355,14 +408,44 @@ class OnvifServer:
                 f"<tt:Media><tt:XAddr>{base_http}/onvif/media_service</tt:XAddr>"
                 "<tt:StreamingCapabilities><tt:RTPMulticast>false</tt:RTPMulticast><tt:RTP_TCP>true</tt:RTP_TCP><tt:RTP_RTSP_TCP>true</tt:RTP_RTSP_TCP></tt:StreamingCapabilities>"
                 "</tt:Media>"
+                f"<tt:Events><tt:XAddr>{base_http}/onvif/event_service</tt:XAddr>"
+                "<tt:WSSubscriptionPolicySupport>false</tt:WSSubscriptionPolicySupport>"
+                "<tt:WSPullPointSupport>true</tt:WSPullPointSupport>"
+                "<tt:WSPausableSubscriptionManagerInterfaceSupport>false</tt:WSPausableSubscriptionManagerInterfaceSupport>"
+                "</tt:Events>"
                 "</tds:Capabilities></tds:GetCapabilitiesResponse>"
             )
 
         if action == "GetServices":
+            include_cap = (_find_first_text(action_el, "IncludeCapability") or "").lower() == "true"
+            dev_cap = (
+                "<tds:Capabilities>"
+                '<tds:Network IPFilter="false" ZeroConfiguration="false" IPVersion6="false" DynDNS="false"/>'
+                '<tds:Security TLS1.0="false" TLS1.1="false" TLS1.2="false" UsernameToken="true" HttpDigest="true"/>'
+                "</tds:Capabilities>"
+                if include_cap
+                else ""
+            )
+            media_cap = (
+                "<tds:Capabilities>"
+                '<trt:Capabilities SnapshotUri="true" Rotation="false" VideoSourceMode="false" OSD="false"/>'
+                "</tds:Capabilities>"
+                if include_cap
+                else ""
+            )
+            evt_cap = (
+                "<tds:Capabilities>"
+                '<tev:Capabilities WSSubscriptionPolicySupport="false" WSPullPointSupport="true" '
+                'WSPausableSubscriptionManagerInterfaceSupport="false" MaxNotificationProducers="4" MaxPullPoints="8"/>'
+                "</tds:Capabilities>"
+                if include_cap
+                else ""
+            )
             return 200, _soap_envelope(
                 "<tds:GetServicesResponse>"
-                f"<tds:Service><tds:Namespace>http://www.onvif.org/ver10/device/wsdl</tds:Namespace><tds:XAddr>{base_http}/onvif/device_service</tds:XAddr><tds:Version><tt:Major>2</tt:Major><tt:Minor>40</tt:Minor></tds:Version></tds:Service>"
-                f"<tds:Service><tds:Namespace>http://www.onvif.org/ver10/media/wsdl</tds:Namespace><tds:XAddr>{base_http}/onvif/media_service</tds:XAddr><tds:Version><tt:Major>2</tt:Major><tt:Minor>40</tt:Minor></tds:Version></tds:Service>"
+                f"<tds:Service><tds:Namespace>http://www.onvif.org/ver10/device/wsdl</tds:Namespace><tds:XAddr>{base_http}/onvif/device_service</tds:XAddr>{dev_cap}<tds:Version><tt:Major>2</tt:Major><tt:Minor>40</tt:Minor></tds:Version></tds:Service>"
+                f"<tds:Service><tds:Namespace>http://www.onvif.org/ver10/media/wsdl</tds:Namespace><tds:XAddr>{base_http}/onvif/media_service</tds:XAddr>{media_cap}<tds:Version><tt:Major>2</tt:Major><tt:Minor>40</tt:Minor></tds:Version></tds:Service>"
+                f"<tds:Service><tds:Namespace>http://www.onvif.org/ver10/events/wsdl</tds:Namespace><tds:XAddr>{base_http}/onvif/event_service</tds:XAddr>{evt_cap}<tds:Version><tt:Major>2</tt:Major><tt:Minor>40</tt:Minor></tds:Version></tds:Service>"
                 "</tds:GetServicesResponse>"
             )
 
@@ -494,6 +577,7 @@ class OnvifServer:
                 "<trt:GetVideoEncoderConfigurationOptionsResponse><trt:Options>"
                 "<tt:QualityRange><tt:Min>1</tt:Min><tt:Max>10</tt:Max></tt:QualityRange>"
                 "<tt:H264>"
+                "<tt:ResolutionsAvailable><tt:Width>3840</tt:Width><tt:Height>2160</tt:Height></tt:ResolutionsAvailable>"
                 "<tt:ResolutionsAvailable><tt:Width>2560</tt:Width><tt:Height>1440</tt:Height></tt:ResolutionsAvailable>"
                 "<tt:ResolutionsAvailable><tt:Width>1920</tt:Width><tt:Height>1080</tt:Height></tt:ResolutionsAvailable>"
                 "<tt:ResolutionsAvailable><tt:Width>1280</tt:Width><tt:Height>720</tt:Height></tt:ResolutionsAvailable>"
@@ -529,6 +613,150 @@ class OnvifServer:
                 "<tt:Timeout>PT60S</tt:Timeout>"
                 "</trt:MediaUri></trt:GetSnapshotUriResponse>"
             )
+
+        if action == "GetEventProperties":
+            return 200, _soap_envelope(
+                "<tev:GetEventPropertiesResponse>"
+                "<tev:TopicNamespaceLocation>http://www.onvif.org/onvif/ver10/topics/topicns.xml</tev:TopicNamespaceLocation>"
+                "<wsnt:FixedTopicSet>true</wsnt:FixedTopicSet>"
+                "<wstop:TopicSet>"
+                "<tns1:VideoSource><tns1:MotionAlarm wstop:topic=\"true\">"
+                "<tt:MessageDescription IsProperty=\"true\">"
+                "<tt:Source><tt:SimpleItemDescription Name=\"Source\" Type=\"tt:ReferenceToken\"/></tt:Source>"
+                "<tt:Data><tt:SimpleItemDescription Name=\"State\" Type=\"xs:boolean\"/></tt:Data>"
+                "</tt:MessageDescription>"
+                "</tns1:MotionAlarm></tns1:VideoSource>"
+                "<tns1:RuleEngine><tns1:CellMotionDetector><tns1:Motion wstop:topic=\"true\">"
+                "<tt:MessageDescription IsProperty=\"true\">"
+                "<tt:Source>"
+                "<tt:SimpleItemDescription Name=\"VideoSourceConfigurationToken\" Type=\"tt:ReferenceToken\"/>"
+                "<tt:SimpleItemDescription Name=\"VideoAnalyticsConfigurationToken\" Type=\"tt:ReferenceToken\"/>"
+                "<tt:SimpleItemDescription Name=\"Rule\" Type=\"xs:string\"/>"
+                "</tt:Source>"
+                "<tt:Data><tt:SimpleItemDescription Name=\"IsMotion\" Type=\"xs:boolean\"/></tt:Data>"
+                "</tt:MessageDescription>"
+                "</tns1:Motion></tns1:CellMotionDetector></tns1:RuleEngine>"
+                "</wstop:TopicSet>"
+                "<wsnt:TopicExpressionDialect>http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet</wsnt:TopicExpressionDialect>"
+                "<wsnt:TopicExpressionDialect>http://docs.oasis-open.org/wsn/t-1/TopicExpression/Concrete</wsnt:TopicExpressionDialect>"
+                "<tev:MessageContentFilterDialect>http://www.onvif.org/ver10/tev/messageContentFilter/ItemFilter</tev:MessageContentFilterDialect>"
+                "<tev:MessageContentSchemaLocation>http://www.onvif.org/onvif/ver10/schema/onvif.xsd</tev:MessageContentSchemaLocation>"
+                "</tev:GetEventPropertiesResponse>"
+            )
+
+        if action == "CreatePullPointSubscription":
+            ttl = max(30.0, min(300.0, _parse_iso_duration(_find_first_text(action_el, "InitialTerminationTime"), 60.0)))
+            now_t = datetime.datetime.now(datetime.timezone.utc).timestamp()
+            term_t = now_t + ttl
+            sub_id = f"sub-{secrets.token_hex(8)}"
+            with self._subs_lock:
+                # Prune stale subscriptions first to keep memory bounded
+                stale = [k for k, v in self._subs.items() if v.get("expires_at", 0.0) <= now_t]
+                for k in stale:
+                    self._subs.pop(k, None)
+                self._subs[sub_id] = {"last_seq": -1, "expires_at": term_t, "needs_init": True}
+            return 200, _soap_envelope(
+                "<tev:CreatePullPointSubscriptionResponse>"
+                f"<tev:SubscriptionReference><wsa:Address>{base_http}/onvif/subscription/{sub_id}</wsa:Address></tev:SubscriptionReference>"
+                f"<wsnt:CurrentTime>{_iso_utc(now_t)}</wsnt:CurrentTime>"
+                f"<wsnt:TerminationTime>{_iso_utc(term_t)}</wsnt:TerminationTime>"
+                "</tev:CreatePullPointSubscriptionResponse>"
+            )
+
+        if action == "PullMessages":
+            sub_id = request_path.rsplit("/", 1)[-1] if "/onvif/subscription/" in request_path else ""
+            timeout_s = max(0.2, min(10.0, _parse_iso_duration(_find_first_text(action_el, "Timeout"), 5.0)))
+            now_t = datetime.datetime.now(datetime.timezone.utc).timestamp()
+
+            with self._subs_lock:
+                sub = self._subs.get(sub_id)
+                if sub is None:
+                    sub = {"last_seq": -1, "expires_at": now_t + 60.0, "needs_init": True}
+                    if sub_id:
+                        self._subs[sub_id] = sub
+                needs_init = bool(sub.get("needs_init", False))
+                last_seq = int(sub.get("last_seq", -1))
+
+            if self.event_engine is not None:
+                if needs_init:
+                    seq, active, _ = self.event_engine.get_current_state()
+                else:
+                    seq, active, _ = self.event_engine.wait_for_change(last_seq, timeout_s)
+            else:
+                seq, active = 0, False
+
+            emit = needs_init or (seq != last_seq)
+            prop_op = "Initialized" if needs_init else "Changed"
+            now_t = datetime.datetime.now(datetime.timezone.utc).timestamp()
+            term_t = now_t + 60.0
+            with self._subs_lock:
+                if sub_id in self._subs:
+                    self._subs[sub_id]["last_seq"] = seq
+                    self._subs[sub_id]["needs_init"] = False
+                    self._subs[sub_id]["expires_at"] = term_t
+
+            msgs_xml = ""
+            if emit:
+                val_str = "true" if active else "false"
+                utc_str = _iso_utc(now_t)
+                msgs_xml = (
+                    "<wsnt:NotificationMessage>"
+                    '<wsnt:Topic Dialect="http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet">'
+                    "tns1:VideoSource/MotionAlarm</wsnt:Topic>"
+                    "<wsnt:Message>"
+                    f'<tt:Message UtcTime="{utc_str}" PropertyOperation="{prop_op}">'
+                    '<tt:Source><tt:SimpleItem Name="Source" Value="VideoSource_1"/></tt:Source>'
+                    f'<tt:Data><tt:SimpleItem Name="State" Value="{val_str}"/></tt:Data>'
+                    "</tt:Message></wsnt:Message></wsnt:NotificationMessage>"
+                    "<wsnt:NotificationMessage>"
+                    '<wsnt:Topic Dialect="http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet">'
+                    "tns1:RuleEngine/CellMotionDetector/Motion</wsnt:Topic>"
+                    "<wsnt:Message>"
+                    f'<tt:Message UtcTime="{utc_str}" PropertyOperation="{prop_op}">'
+                    "<tt:Source>"
+                    '<tt:SimpleItem Name="VideoSourceConfigurationToken" Value="VideoSourceConfig_1"/>'
+                    '<tt:SimpleItem Name="VideoAnalyticsConfigurationToken" Value="VideoAnalyticsConfig_1"/>'
+                    '<tt:SimpleItem Name="Rule" Value="MyMotionDetectorRule"/>'
+                    "</tt:Source>"
+                    f'<tt:Data><tt:SimpleItem Name="IsMotion" Value="{val_str}"/></tt:Data>'
+                    "</tt:Message></wsnt:Message></wsnt:NotificationMessage>"
+                )
+
+            return 200, _soap_envelope(
+                "<tev:PullMessagesResponse>"
+                f"<tev:CurrentTime>{_iso_utc(now_t)}</tev:CurrentTime>"
+                f"<tev:TerminationTime>{_iso_utc(term_t)}</tev:TerminationTime>"
+                f"{msgs_xml}"
+                "</tev:PullMessagesResponse>"
+            )
+
+        if action == "Renew":
+            sub_id = request_path.rsplit("/", 1)[-1] if "/onvif/subscription/" in request_path else ""
+            ttl = max(30.0, min(300.0, _parse_iso_duration(_find_first_text(action_el, "TerminationTime"), 60.0)))
+            now_t = datetime.datetime.now(datetime.timezone.utc).timestamp()
+            term_t = now_t + ttl
+            with self._subs_lock:
+                if sub_id in self._subs:
+                    self._subs[sub_id]["expires_at"] = term_t
+            return 200, _soap_envelope(
+                "<wsnt:RenewResponse>"
+                f"<wsnt:TerminationTime>{_iso_utc(term_t)}</wsnt:TerminationTime>"
+                f"<wsnt:CurrentTime>{_iso_utc(now_t)}</wsnt:CurrentTime>"
+                "</wsnt:RenewResponse>"
+            )
+
+        if action == "Unsubscribe":
+            sub_id = request_path.rsplit("/", 1)[-1] if "/onvif/subscription/" in request_path else ""
+            with self._subs_lock:
+                self._subs.pop(sub_id, None)
+            return 200, _soap_envelope("<wsnt:UnsubscribeResponse/>")
+
+        if action == "SetSynchronizationPoint":
+            sub_id = request_path.rsplit("/", 1)[-1] if "/onvif/subscription/" in request_path else ""
+            with self._subs_lock:
+                if sub_id in self._subs:
+                    self._subs[sub_id]["needs_init"] = True
+            return 200, _soap_envelope("<tev:SetSynchronizationPointResponse/>")
 
         return 200, _soap_envelope(f"<{action}Response/>")
 

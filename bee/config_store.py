@@ -58,9 +58,14 @@ DEFAULTS: Dict[str, Any] = {
     "timezone": "UTC",
     "speed_unit": "km/h",
     "map_region": "au-all",
+    "auto_day_night": True,
     "exposure_profile": "day",
     "exposure_comp": 0,
     "thermal_guard_enabled": True,
+    "onvif_events_enabled": True,
+    "imu_trigger_enabled": True,
+    "imu_threshold_g": 0.65,
+    "event_hold_s": 15,
     "onvif_user": "protect",
     "onvif_port": 8080,
     "onvif_enable_port_80": True,
@@ -151,13 +156,18 @@ class ConfigStore:
             "osd_show_street",
             "osd_show_coords",
             "osd_speed_alert",
+            "auto_day_night",
             "thermal_guard_enabled",
+            "onvif_events_enabled",
+            "imu_trigger_enabled",
             "onvif_enable_port_80",
         ):
             if isinstance(val, str):
                 return val.strip().lower() in ("1", "true", "yes", "on")
             return bool(val)
-        if key in ("fps", "bitrate_kbps", "sub_bitrate_kbps", "exposure_comp"):
+        if key == "imu_threshold_g":
+            return round(max(0.15, min(3.0, float(val))), 2)
+        if key in ("fps", "bitrate_kbps", "sub_bitrate_kbps", "exposure_comp", "event_hold_s"):
             iv = int(round(float(val)))
             if key == "fps":
                 return max(5, min(30, iv))
@@ -167,6 +177,8 @@ class ConfigStore:
                 return max(200, min(2000, iv))
             if key == "exposure_comp":
                 return max(-4, min(4, iv))
+            if key == "event_hold_s":
+                return max(5, min(60, iv))
         if key == "mode":
             s = str(val).strip().lower()
             return s if s in ("1080p_osd", "1440p_osd", "720p_osd", "4k_pure") else "1080p_osd"
