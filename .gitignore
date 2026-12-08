@@ -1,0 +1,31 @@
+# Credentials & runtime config (NEVER commit)
+.credentials.json
+config.json
+auto.crt
+auto.key
+.env
+homeassistant/secrets.yaml
+homeassistant/.bee_dashcam_host
+
+# Compiled offline map databases & snapshots
+*.db
+*.db.new
+*.gpkg
+*.gpkg.zip
+*.jpg
+*.jpeg
+*.png
+!screenshots/*.jpg
+!screenshots/*.png
+
+# Downloaded binaries & archives
+bee/mediamtx
+*.tar.gz
+*.zip
+
+# Python caches & backups
+__pycache__/
+*.py[cod]
+*.orig
+*.prev
+*.bak

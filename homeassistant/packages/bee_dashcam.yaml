@@ -1,0 +1,1204 @@
+################################################################################
+# Bee ONVIF Dashcam · Generic Home Assistant Package
+#
+# Architectural Context:
+#   Integrates a Hivemapper Bee running `bee-onvif-dashcam` into Home Assistant.
+#   Designed for vehicle ignition power: polling returns cleanly while parked,
+#   settings verify against live SHA-256 config checksums (`sensor.bee_dashcam_config_sync`),
+#   and destructive operations (Wi-Fi switch / reboot) are gated behind a
+#   60-second auto-relocking safety toggle.
+#
+# Setup:
+#   1. Copy `bee_dashcam_poll.py` to `/config/bee_dashcam_poll.py`.
+#   2. Copy this file to `/config/packages/bee_dashcam.yaml` (requires
+#      `packages: !include_dir_named packages` in `configuration.yaml`).
+#   3. Add `bee_dashcam_api_token` and `bee_dashcam_host` to `/config/secrets.yaml`.
+#   4. Update Device IP (`input_text.bee_dashcam_host`) anytime from the GUI.
+################################################################################
+
+command_line:
+  - sensor:
+      name: Bee Dashcam Telemetry
+      unique_id: bee_dashcam_telemetry
+      command: "python3 /config/bee_dashcam_poll.py"
+      command_timeout: 8
+      scan_interval: 60
+      value_template: "{{ value_json.state_label | default('Ignition Off') }}"
+      icon: mdi:car-esp
+      json_attributes:
+        - online
+        - streaming
+        - config_hash
+        - last_action_message
+        - last_action_at
+        - mode
+        - width
+        - height
+        - target_fps
+        - actual_fps
+        - sub_fps
+        - bitrate_mbps
+        - thermal_throttled
+        - restarts
+        - last_error
+        - soc_temp_c
+        - disk_free_gb
+        - load1
+        - uptime_s
+        - timezone
+        - speed_unit
+        - cfg_label
+        - cfg_mode
+        - cfg_fps
+        - cfg_bitrate_kbps
+        - cfg_osd_enabled
+        - cfg_osd_show_datetime
+        - cfg_osd_24h
+        - cfg_osd_show_speed
+        - cfg_osd_show_limit
+        - cfg_osd_show_street
+        - cfg_osd_show_coords
+        - cfg_osd_speed_alert
+        - cfg_osd_position
+        - cfg_osd_scale
+        - cfg_osd_bg_style
+        - cfg_orientation
+        - cfg_timezone
+        - cfg_speed_unit
+        - cfg_exposure_comp
+        - cfg_thermal_guard_enabled
+        - gnss_fix
+        - satellites_used
+        - speed_kmh
+        - speed_limit_kmh
+        - street
+        - suburb
+        - lat
+        - lon
+        - wifi_ssid
+        - wifi_backup_ssid
+        - wifi_ip
+        - wifi_signal_dbm
+        - wifi_reconnect_attempts
+        - wifi_update_status
+        - wifi_update_message
+        - wifi_scan_options
+        - wifi_scanned_at
+        - map_installed
+        - map_scope
+        - map_build_date
+        - map_geofabrik_lm
+        - map_road_count
+        - map_place_count
+        - map_db_size_mb
+        - map_update_status
+        - map_update_scope
+        - map_update_message
+        - map_latest_available
+        - map_update_available
+
+shell_command:
+  bee_dashcam_set_host: 'python3 /config/bee_dashcam_poll.py --set-host "{{ host }}"'
+
+input_text:
+  bee_dashcam_label:
+    name: Camera Label
+    initial: "Front Dashcam"
+    max: 40
+    icon: mdi:label-outline
+  bee_dashcam_host:
+    name: Device IP
+    initial: "192.168.1.100"
+    max: 128
+    icon: mdi:ip-network-outline
+  bee_dashcam_timezone:
+    name: Timezone
+    initial: "UTC"
+    max: 64
+    icon: mdi:earth
+  bee_dashcam_wifi_ssid:
+    name: New Wi-Fi SSID
+    initial: ""
+    max: 32
+    icon: mdi:wifi-plus
+  bee_dashcam_wifi_psk:
+    name: New Wi-Fi Password
+    initial: ""
+    max: 63
+    mode: password
+    icon: mdi:form-textbox-password
+  bee_dashcam_map_custom_region:
+    name: Custom Geofabrik Region
+    initial: ""
+    max: 128
+    icon: mdi:map-plus
+
+input_boolean:
+  bee_dashcam_osd_enabled:
+    name: OSD Enabled
+    initial: true
+    icon: mdi:subtitles-outline
+  bee_dashcam_osd_datetime:
+    name: Show Date/Time
+    initial: true
+    icon: mdi:clock-outline
+  bee_dashcam_osd_24h:
+    name: 24-Hour Time
+    initial: true
+    icon: mdi:hours-24
+  bee_dashcam_osd_speed:
+    name: Show Speed
+    initial: true
+    icon: mdi:speedometer
+  bee_dashcam_osd_limit:
+    name: Show Speed Limit
+    initial: true
+    icon: mdi:sign-caution
+  bee_dashcam_osd_street:
+    name: Show Street & Suburb
+    initial: true
+    icon: mdi:road-variant
+  bee_dashcam_osd_coords:
+    name: Show Coordinates
+    initial: true
+    icon: mdi:crosshairs-gps
+  bee_dashcam_osd_speed_alert:
+    name: Speeding Highlight (>5 over)
+    initial: false
+    icon: mdi:speedometer-slow
+  bee_dashcam_auto_day_night:
+    name: Auto Day/Night Exposure
+    initial: true
+    icon: mdi:theme-light-dark
+  bee_dashcam_thermal_guard:
+    name: Thermal Auto-Throttle (82 °C)
+    initial: true
+    icon: mdi:thermometer-alert
+  bee_dashcam_map_auto_update:
+    name: Auto-Update Maps When Online
+    initial: true
+    icon: mdi:map-clock-outline
+  bee_dashcam_safety_unlock:
+    name: Unlock Destructive Actions (60s)
+    initial: false
+    icon: mdi:shield-lock-open-outline
+
+input_select:
+  bee_dashcam_mode:
+    name: Stream Mode
+    options:
+      - 1080p_osd
+      - 1440p_osd
+      - 720p_osd
+      - 4k_pure
+    initial: 1080p_osd
+    icon: mdi:video-high-definition
+  bee_dashcam_orientation:
+    name: Camera Orientation
+    options:
+      - normal
+      - rotate_180
+    initial: normal
+    icon: mdi:rotate-180
+  bee_dashcam_osd_position:
+    name: OSD Position
+    options:
+      - top_left
+      - bottom_left
+    initial: top_left
+    icon: mdi:dock-top
+  bee_dashcam_osd_scale:
+    name: OSD Font Scale
+    options:
+      - small
+      - medium
+      - large
+    initial: medium
+    icon: mdi:format-size
+  bee_dashcam_osd_bg_style:
+    name: OSD Pill Style
+    options:
+      - translucent
+      - solid
+      - minimal
+    initial: translucent
+    icon: mdi:card-text-outline
+  bee_dashcam_speed_unit:
+    name: Speed Unit
+    options:
+      - km/h
+      - mph
+    initial: km/h
+    icon: mdi:speedometer-medium
+  bee_dashcam_exposure_profile:
+    name: Manual Exposure Profile
+    options:
+      - day
+      - night
+    initial: day
+    icon: mdi:weather-sunset
+  bee_dashcam_wifi_found:
+    name: Discovered Wi-Fi Networks
+    options:
+      - "Tap Scan Wi-Fi Networks"
+    initial: "Tap Scan Wi-Fi Networks"
+    icon: mdi:wifi-marker
+  bee_dashcam_map_schedule:
+    name: Map Auto-Update Schedule
+    options:
+      - Manual
+      - Weekly
+      - Monthly
+    initial: Monthly
+    icon: mdi:calendar-sync
+  bee_dashcam_map_region:
+    name: Map Region Preset
+    options:
+      - au-all
+      - au-qld
+      - au-nsw
+      - au-vic
+      - au-wa
+      - au-sa
+      - au-tas
+      - au-nt
+      - nz
+      - uk
+      - us-california
+      - us-texas
+      - us-florida
+      - us-new-york
+      - eu-berlin
+      - eu-ile-de-france
+      - ca-ontario
+    initial: au-all
+    icon: mdi:map-search-outline
+
+input_number:
+  bee_dashcam_fps:
+    name: Target FPS
+    min: 10
+    max: 30
+    step: 1
+    initial: 20
+    unit_of_measurement: fps
+    mode: slider
+    icon: mdi:framerate
+  bee_dashcam_bitrate_kbps:
+    name: Main Bitrate
+    min: 2000
+    max: 14000
+    step: 500
+    initial: 6000
+    unit_of_measurement: kbps
+    mode: slider
+    icon: mdi:bitrate
+  bee_dashcam_exposure_comp:
+    name: Exposure Compensation
+    min: -4
+    max: 4
+    step: 1
+    initial: 0
+    unit_of_measurement: EV
+    mode: slider
+    icon: mdi:brightness-6
+
+input_button:
+  bee_dashcam_scan_wifi:
+    name: Scan Wi-Fi Networks
+    icon: mdi:wifi-refresh
+  bee_dashcam_apply_wifi:
+    name: Apply Wi-Fi (Keep Backup)
+    icon: mdi:wifi-sync
+  bee_dashcam_sync_now:
+    name: Force Sync to Bee
+    icon: mdi:cloud-upload-outline
+  bee_dashcam_pull_from_bee:
+    name: Pull Settings From Bee
+    icon: mdi:cloud-download-outline
+  bee_dashcam_check_maps:
+    name: Check Map Updates
+    icon: mdi:map-check-outline
+  bee_dashcam_update_maps:
+    name: Update Maps Now
+    icon: mdi:database-refresh-outline
+  bee_dashcam_restart_stream:
+    name: Restart Stream
+    icon: mdi:restart
+  bee_dashcam_reboot:
+    name: Reboot Dashcam
+    icon: mdi:power-cycle
+  bee_dashcam_refresh_now:
+    name: Refresh Status
+    icon: mdi:refresh
+
+rest_command:
+  bee_dashcam_push_config:
+    url: "http://{{ states('input_text.bee_dashcam_host') | trim }}:8085/config"
+    method: POST
+    headers:
+      X-Bee-Token: !secret bee_dashcam_api_token
+    content_type: "application/json"
+    timeout: 15
+    payload: >-
+      {{
+        {
+          "label": states("input_text.bee_dashcam_label"),
+          "mode": states("input_select.bee_dashcam_mode"),
+          "orientation": states("input_select.bee_dashcam_orientation"),
+          "fps": states("input_number.bee_dashcam_fps") | int(20),
+          "bitrate_kbps": states("input_number.bee_dashcam_bitrate_kbps") | int(6000),
+          "osd_enabled": is_state("input_boolean.bee_dashcam_osd_enabled", "on"),
+          "osd_show_datetime": is_state("input_boolean.bee_dashcam_osd_datetime", "on"),
+          "osd_24h": is_state("input_boolean.bee_dashcam_osd_24h", "on"),
+          "osd_show_speed": is_state("input_boolean.bee_dashcam_osd_speed", "on"),
+          "osd_show_limit": is_state("input_boolean.bee_dashcam_osd_limit", "on"),
+          "osd_show_street": is_state("input_boolean.bee_dashcam_osd_street", "on"),
+          "osd_show_coords": is_state("input_boolean.bee_dashcam_osd_coords", "on"),
+          "osd_speed_alert": is_state("input_boolean.bee_dashcam_osd_speed_alert", "on"),
+          "osd_position": states("input_select.bee_dashcam_osd_position"),
+          "osd_scale": states("input_select.bee_dashcam_osd_scale"),
+          "osd_bg_style": states("input_select.bee_dashcam_osd_bg_style"),
+          "timezone": states("input_text.bee_dashcam_timezone"),
+          "speed_unit": states("input_select.bee_dashcam_speed_unit"),
+          "map_region": (
+            states("input_text.bee_dashcam_map_custom_region") | trim
+            if (states("input_text.bee_dashcam_map_custom_region") | trim) != ""
+            else states("input_select.bee_dashcam_map_region")
+          ),
+          "exposure_profile": (
+            ("day" if is_state("sun.sun", "above_horizon") else "night")
+            if is_state("input_boolean.bee_dashcam_auto_day_night", "on")
+            else states("input_select.bee_dashcam_exposure_profile")
+          ),
+          "exposure_comp": states("input_number.bee_dashcam_exposure_comp") | int(0),
+          "thermal_guard_enabled": is_state("input_boolean.bee_dashcam_thermal_guard", "on")
+        } | tojson
+      }}
+
+  bee_dashcam_scan_wifi:
+    url: "http://{{ states('input_text.bee_dashcam_host') | trim }}:8085/network/wifi/scan"
+    method: POST
+    headers:
+      X-Bee-Token: !secret bee_dashcam_api_token
+    content_type: "application/json"
+    timeout: 20
+    payload: "{}"
+
+  bee_dashcam_update_wifi:
+    url: "http://{{ states('input_text.bee_dashcam_host') | trim }}:8085/network/wifi"
+    method: POST
+    headers:
+      X-Bee-Token: !secret bee_dashcam_api_token
+    content_type: "application/json"
+    timeout: 15
+    payload: >-
+      {{
+        {
+          "ssid": states("input_text.bee_dashcam_wifi_ssid") | trim,
+          "psk": states("input_text.bee_dashcam_wifi_psk")
+        } | tojson
+      }}
+
+  bee_dashcam_check_maps:
+    url: "http://{{ states('input_text.bee_dashcam_host') | trim }}:8085/maps/check"
+    method: POST
+    headers:
+      X-Bee-Token: !secret bee_dashcam_api_token
+    content_type: "application/json"
+    timeout: 15
+    payload: >-
+      {{
+        {
+          "region": (
+            states("input_text.bee_dashcam_map_custom_region") | trim
+            if (states("input_text.bee_dashcam_map_custom_region") | trim) != ""
+            else states("input_select.bee_dashcam_map_region")
+          )
+        } | tojson
+      }}
+
+  bee_dashcam_update_maps:
+    url: "http://{{ states('input_text.bee_dashcam_host') | trim }}:8085/maps/update"
+    method: POST
+    headers:
+      X-Bee-Token: !secret bee_dashcam_api_token
+    content_type: "application/json"
+    timeout: 15
+    payload: >-
+      {{
+        {
+          "region": (
+            states("input_text.bee_dashcam_map_custom_region") | trim
+            if (states("input_text.bee_dashcam_map_custom_region") | trim) != ""
+            else states("input_select.bee_dashcam_map_region")
+          )
+        } | tojson
+      }}
+
+  bee_dashcam_restart_stream:
+    url: "http://{{ states('input_text.bee_dashcam_host') | trim }}:8085/action/restart_stream"
+    method: POST
+    headers:
+      X-Bee-Token: !secret bee_dashcam_api_token
+    content_type: "application/json"
+    timeout: 15
+    payload: "{}"
+
+  bee_dashcam_reboot:
+    url: "http://{{ states('input_text.bee_dashcam_host') | trim }}:8085/action/reboot"
+    method: POST
+    headers:
+      X-Bee-Token: !secret bee_dashcam_api_token
+    content_type: "application/json"
+    timeout: 15
+    payload: "{}"
+
+template:
+  - binary_sensor:
+      - name: Bee Dashcam Online
+        unique_id: bee_dashcam_online
+        device_class: connectivity
+        icon: mdi:car-connected
+        state: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) }}"
+
+      - name: Bee Dashcam Map Update Available
+        unique_id: bee_dashcam_map_update_available
+        device_class: update
+        icon: mdi:map-marker-alert-outline
+        state: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'map_update_available', true) }}"
+        availability: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) }}"
+
+      - name: Bee Dashcam Thermal Throttled
+        unique_id: bee_dashcam_thermal_throttled
+        device_class: heat
+        icon: mdi:thermometer-alert
+        state: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'thermal_throttled', true) }}"
+        availability: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) }}"
+
+  - sensor:
+      - name: Bee Dashcam Config Sync
+        unique_id: bee_dashcam_config_sync
+        icon: mdi:sync
+        state: >-
+          {% if not is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) %}
+            Pending Sync (Parked)
+          {% else %}
+            {% set checks = [
+              states('input_text.bee_dashcam_label') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_label'),
+              states('input_select.bee_dashcam_mode') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_mode'),
+              states('input_select.bee_dashcam_orientation') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_orientation'),
+              (states('input_number.bee_dashcam_fps') | int(-1)) == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_fps') | int(-2)),
+              (states('input_number.bee_dashcam_bitrate_kbps') | int(-1)) == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_bitrate_kbps') | int(-2)),
+              is_state('input_boolean.bee_dashcam_osd_enabled', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_enabled') == true),
+              is_state('input_boolean.bee_dashcam_osd_datetime', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_show_datetime') == true),
+              is_state('input_boolean.bee_dashcam_osd_24h', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_24h') == true),
+              is_state('input_boolean.bee_dashcam_osd_speed', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_show_speed') == true),
+              is_state('input_boolean.bee_dashcam_osd_limit', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_show_limit') == true),
+              is_state('input_boolean.bee_dashcam_osd_street', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_show_street') == true),
+              is_state('input_boolean.bee_dashcam_osd_coords', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_show_coords') == true),
+              is_state('input_boolean.bee_dashcam_osd_speed_alert', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_speed_alert') == true),
+              states('input_select.bee_dashcam_osd_position') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_position'),
+              states('input_select.bee_dashcam_osd_scale') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_scale'),
+              states('input_select.bee_dashcam_osd_bg_style') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_bg_style'),
+              states('input_text.bee_dashcam_timezone') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_timezone'),
+              states('input_select.bee_dashcam_speed_unit') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_speed_unit'),
+              (states('input_number.bee_dashcam_exposure_comp') | int(-9)) == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_exposure_comp') | int(-8)),
+              is_state('input_boolean.bee_dashcam_thermal_guard', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_thermal_guard_enabled') == true)
+            ] %}
+            {{ 'Synced ✓' if false not in checks else 'Out of Sync' }}
+          {% endif %}
+        attributes:
+          config_hash: "{{ state_attr('sensor.bee_dashcam_telemetry', 'config_hash') | default('', true) }}"
+          last_action: "{{ state_attr('sensor.bee_dashcam_telemetry', 'last_action_message') | default('', true) }}"
+          mismatched_fields: >-
+            {% if not is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) %}
+              []
+            {% else %}
+              {% set pairs = [
+                ('label', states('input_text.bee_dashcam_label') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_label')),
+                ('mode', states('input_select.bee_dashcam_mode') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_mode')),
+                ('orientation', states('input_select.bee_dashcam_orientation') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_orientation')),
+                ('fps', (states('input_number.bee_dashcam_fps') | int(-1)) == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_fps') | int(-2))),
+                ('bitrate_kbps', (states('input_number.bee_dashcam_bitrate_kbps') | int(-1)) == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_bitrate_kbps') | int(-2))),
+                ('osd_enabled', is_state('input_boolean.bee_dashcam_osd_enabled', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_enabled') == true)),
+                ('osd_datetime', is_state('input_boolean.bee_dashcam_osd_datetime', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_show_datetime') == true)),
+                ('osd_24h', is_state('input_boolean.bee_dashcam_osd_24h', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_24h') == true)),
+                ('osd_speed', is_state('input_boolean.bee_dashcam_osd_speed', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_show_speed') == true)),
+                ('osd_limit', is_state('input_boolean.bee_dashcam_osd_limit', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_show_limit') == true)),
+                ('osd_street', is_state('input_boolean.bee_dashcam_osd_street', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_show_street') == true)),
+                ('osd_coords', is_state('input_boolean.bee_dashcam_osd_coords', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_show_coords') == true)),
+                ('osd_speed_alert', is_state('input_boolean.bee_dashcam_osd_speed_alert', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_speed_alert') == true)),
+                ('osd_position', states('input_select.bee_dashcam_osd_position') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_position')),
+                ('osd_scale', states('input_select.bee_dashcam_osd_scale') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_scale')),
+                ('osd_bg_style', states('input_select.bee_dashcam_osd_bg_style') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_bg_style')),
+                ('timezone', states('input_text.bee_dashcam_timezone') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_timezone')),
+                ('speed_unit', states('input_select.bee_dashcam_speed_unit') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_speed_unit')),
+                ('exposure_comp', (states('input_number.bee_dashcam_exposure_comp') | int(-9)) == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_exposure_comp') | int(-8))),
+                ('thermal_guard', is_state('input_boolean.bee_dashcam_thermal_guard', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_thermal_guard_enabled') == true))
+              ] %}
+              {{ pairs | rejectattr(1) | map(attribute=0) | list }}
+            {% endif %}
+
+      - name: Bee Dashcam Last Event
+        unique_id: bee_dashcam_last_event
+        icon: mdi:check-decagram-outline
+        state: "{{ state_attr('sensor.bee_dashcam_telemetry', 'last_action_message') | default('Idle', true) }}"
+        availability: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) }}"
+
+      - name: Bee Dashcam FPS
+        unique_id: bee_dashcam_fps
+        unit_of_measurement: fps
+        state_class: measurement
+        icon: mdi:framerate
+        state: "{{ state_attr('sensor.bee_dashcam_telemetry', 'actual_fps') }}"
+        availability: >-
+          {{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true)
+             and state_attr('sensor.bee_dashcam_telemetry', 'actual_fps') is number }}
+
+      - name: Bee Dashcam SoC Temp
+        unique_id: bee_dashcam_soc_temp
+        device_class: temperature
+        unit_of_measurement: "°C"
+        state_class: measurement
+        icon: mdi:thermometer
+        state: "{{ state_attr('sensor.bee_dashcam_telemetry', 'soc_temp_c') }}"
+        availability: >-
+          {{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true)
+             and state_attr('sensor.bee_dashcam_telemetry', 'soc_temp_c') is number }}
+
+      - name: Bee Dashcam Disk Free
+        unique_id: bee_dashcam_disk_free
+        device_class: data_size
+        unit_of_measurement: GB
+        state_class: measurement
+        icon: mdi:harddisk
+        state: "{{ state_attr('sensor.bee_dashcam_telemetry', 'disk_free_gb') }}"
+        availability: >-
+          {{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true)
+             and state_attr('sensor.bee_dashcam_telemetry', 'disk_free_gb') is number }}
+
+      - name: Bee Dashcam Bitrate
+        unique_id: bee_dashcam_bitrate
+        unit_of_measurement: Mbps
+        state_class: measurement
+        icon: mdi:speedometer
+        state: "{{ state_attr('sensor.bee_dashcam_telemetry', 'bitrate_mbps') }}"
+        availability: >-
+          {{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true)
+             and state_attr('sensor.bee_dashcam_telemetry', 'bitrate_mbps') is number }}
+
+      - name: Bee Dashcam Speed
+        unique_id: bee_dashcam_speed
+        device_class: speed
+        unit_of_measurement: "km/h"
+        state_class: measurement
+        icon: mdi:speedometer
+        state: "{{ state_attr('sensor.bee_dashcam_telemetry', 'speed_kmh') }}"
+        availability: >-
+          {{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true)
+             and is_state_attr('sensor.bee_dashcam_telemetry', 'gnss_fix', true)
+             and state_attr('sensor.bee_dashcam_telemetry', 'speed_kmh') is number }}
+
+      - name: Bee Dashcam Speed Limit
+        unique_id: bee_dashcam_speed_limit
+        unit_of_measurement: "km/h"
+        icon: mdi:sign-caution
+        state: "{{ state_attr('sensor.bee_dashcam_telemetry', 'speed_limit_kmh') }}"
+        availability: >-
+          {{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true)
+             and state_attr('sensor.bee_dashcam_telemetry', 'speed_limit_kmh') is number }}
+
+      - name: Bee Dashcam Street
+        unique_id: bee_dashcam_street
+        icon: mdi:map-marker-path
+        state: >-
+          {% set fix = state_attr('sensor.bee_dashcam_telemetry', 'gnss_fix') %}
+          {% if not fix %}
+            Acquiring GPS...
+          {% else %}
+            {% set st = state_attr('sensor.bee_dashcam_telemetry', 'street') | default('', true) %}
+            {% set sub = state_attr('sensor.bee_dashcam_telemetry', 'suburb') | default('', true) %}
+            {% if st and sub %}
+              {{ st }}, {{ sub }}
+            {% elif st or sub %}
+              {{ st or sub }}
+            {% else %}
+              GPS Locked
+            {% endif %}
+          {% endif %}
+        availability: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) }}"
+
+      - name: Bee Dashcam Wi-Fi
+        unique_id: bee_dashcam_wifi
+        icon: mdi:wifi
+        state: "{{ state_attr('sensor.bee_dashcam_telemetry', 'wifi_ssid') | default('Disconnected', true) }}"
+        attributes:
+          backup_ssid: "{{ state_attr('sensor.bee_dashcam_telemetry', 'wifi_backup_ssid') | default('', true) }}"
+          ip: "{{ state_attr('sensor.bee_dashcam_telemetry', 'wifi_ip') | default('', true) }}"
+          signal_dbm: "{{ state_attr('sensor.bee_dashcam_telemetry', 'wifi_signal_dbm') }}"
+          update_status: "{{ state_attr('sensor.bee_dashcam_telemetry', 'wifi_update_status') | default('idle', true) }}"
+          update_message: "{{ state_attr('sensor.bee_dashcam_telemetry', 'wifi_update_message') | default('', true) }}"
+        availability: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) }}"
+
+      - name: Bee Dashcam Map Status
+        unique_id: bee_dashcam_map_status
+        icon: mdi:map-clock
+        state: "{{ state_attr('sensor.bee_dashcam_telemetry', 'map_update_status') | default('idle', true) }}"
+        attributes:
+          message: "{{ state_attr('sensor.bee_dashcam_telemetry', 'map_update_message') | default('', true) }}"
+          scope: "{{ state_attr('sensor.bee_dashcam_telemetry', 'map_update_scope') | default('', true) }}"
+        availability: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) }}"
+
+      - name: Bee Dashcam Map Installed
+        unique_id: bee_dashcam_map_installed
+        icon: mdi:database-check-outline
+        state: "{{ state_attr('sensor.bee_dashcam_telemetry', 'map_build_date') | default('Unknown', true) }}"
+        attributes:
+          scope: "{{ state_attr('sensor.bee_dashcam_telemetry', 'map_scope') | default('', true) }}"
+          road_count: "{{ state_attr('sensor.bee_dashcam_telemetry', 'map_road_count') | default(0, true) }}"
+          db_size_mb: "{{ state_attr('sensor.bee_dashcam_telemetry', 'map_db_size_mb') | default(0, true) }}"
+          geofabrik_last_modified: "{{ state_attr('sensor.bee_dashcam_telemetry', 'map_geofabrik_lm') | default('', true) }}"
+        availability: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) }}"
+
+      - name: Bee Dashcam Map Latest
+        unique_id: bee_dashcam_map_latest
+        icon: mdi:cloud-check-outline
+        state: >-
+          {% set latest = state_attr('sensor.bee_dashcam_telemetry', 'map_latest_available') %}
+          {{ latest if latest else 'Not checked yet' }}
+        availability: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) }}"
+
+  - image:
+      - name: Bee Dashcam Snapshot
+        unique_id: bee_dashcam_snapshot
+        url: "http://{{ states('input_text.bee_dashcam_host') | trim }}:8080/snapshot.jpg?u={{ state_attr('sensor.bee_dashcam_telemetry', 'uptime_s') | default(0) }}"
+        verify_ssl: false
+
+  - triggers:
+      - trigger: state
+        entity_id: sensor.bee_dashcam_telemetry
+    conditions:
+      - condition: template
+        value_template: >-
+          {{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true)
+             and is_state_attr('sensor.bee_dashcam_telemetry', 'gnss_fix', true)
+             and state_attr('sensor.bee_dashcam_telemetry', 'lat') is number
+             and state_attr('sensor.bee_dashcam_telemetry', 'lon') is number }}
+    sensor:
+      - name: Bee Dashcam Last Location
+        unique_id: bee_dashcam_last_location
+        icon: mdi:map-marker-radius
+        state: >-
+          {% set st = state_attr('sensor.bee_dashcam_telemetry', 'street') | default('', true) %}
+          {% set sub = state_attr('sensor.bee_dashcam_telemetry', 'suburb') | default('', true) %}
+          {% if st and sub %}
+            {{ st }}, {{ sub }}
+          {% elif st or sub %}
+            {{ st or sub }}
+          {% else %}
+            {{ state_attr('sensor.bee_dashcam_telemetry', 'lat') }}, {{ state_attr('sensor.bee_dashcam_telemetry', 'lon') }}
+          {% endif %}
+        attributes:
+          street: "{{ state_attr('sensor.bee_dashcam_telemetry', 'street') | default('', true) }}"
+          suburb: "{{ state_attr('sensor.bee_dashcam_telemetry', 'suburb') | default('', true) }}"
+          latitude: "{{ state_attr('sensor.bee_dashcam_telemetry', 'lat') }}"
+          longitude: "{{ state_attr('sensor.bee_dashcam_telemetry', 'lon') }}"
+          speed_limit_kmh: "{{ state_attr('sensor.bee_dashcam_telemetry', 'speed_limit_kmh') }}"
+          updated_at: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}"
+
+automation:
+  - id: bee_dashcam_sync_runtime_host
+    alias: Bee Dashcam Sync Runtime Host IP
+    description: Persist the Device IP helper so polling follows router IP changes without HA restart.
+    mode: restart
+    triggers:
+      - trigger: homeassistant
+        event: start
+      - trigger: state
+        entity_id: input_text.bee_dashcam_host
+    actions:
+      - action: shell_command.bee_dashcam_set_host
+        data:
+          host: "{{ states('input_text.bee_dashcam_host') | trim }}"
+      - delay: "00:00:02"
+      - action: homeassistant.update_entity
+        target:
+          entity_id: sensor.bee_dashcam_telemetry
+
+  - id: bee_dashcam_safety_auto_relock
+    alias: Bee Dashcam Auto-Relock Safety Guard
+    description: Re-lock destructive Wi-Fi and Reboot controls automatically after 60 seconds.
+    mode: restart
+    triggers:
+      - trigger: state
+        entity_id: input_boolean.bee_dashcam_safety_unlock
+        to: "on"
+        for: "00:01:00"
+    actions:
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.bee_dashcam_safety_unlock
+
+  - id: bee_dashcam_push_settings_on_change
+    alias: Bee Dashcam Push Settings On Change
+    description: Push helper OSD, video, timezone, units, and exposure settings when changed while online.
+    mode: restart
+    triggers:
+      - trigger: state
+        entity_id:
+          - input_text.bee_dashcam_label
+          - input_text.bee_dashcam_timezone
+          - input_text.bee_dashcam_map_custom_region
+          - input_select.bee_dashcam_mode
+          - input_select.bee_dashcam_orientation
+          - input_select.bee_dashcam_osd_position
+          - input_select.bee_dashcam_osd_scale
+          - input_select.bee_dashcam_osd_bg_style
+          - input_select.bee_dashcam_speed_unit
+          - input_select.bee_dashcam_exposure_profile
+          - input_select.bee_dashcam_map_region
+          - input_number.bee_dashcam_fps
+          - input_number.bee_dashcam_bitrate_kbps
+          - input_number.bee_dashcam_exposure_comp
+          - input_boolean.bee_dashcam_osd_enabled
+          - input_boolean.bee_dashcam_osd_datetime
+          - input_boolean.bee_dashcam_osd_24h
+          - input_boolean.bee_dashcam_osd_speed
+          - input_boolean.bee_dashcam_osd_limit
+          - input_boolean.bee_dashcam_osd_street
+          - input_boolean.bee_dashcam_osd_coords
+          - input_boolean.bee_dashcam_osd_speed_alert
+          - input_boolean.bee_dashcam_auto_day_night
+          - input_boolean.bee_dashcam_thermal_guard
+    conditions:
+      - condition: state
+        entity_id: binary_sensor.bee_dashcam_online
+        state: "on"
+    actions:
+      - delay: "00:00:01"
+      - action: rest_command.bee_dashcam_push_config
+      - delay: "00:00:02"
+      - action: homeassistant.update_entity
+        target:
+          entity_id: sensor.bee_dashcam_telemetry
+
+  - id: bee_dashcam_sync_on_ignition_boot
+    alias: Bee Dashcam Sync On Ignition Boot
+    description: Auto-sync any settings edited while parked plus sun exposure on ignition boot.
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.bee_dashcam_online
+        from: "off"
+        to: "on"
+        for: "00:00:05"
+    actions:
+      - action: rest_command.bee_dashcam_push_config
+      - delay: "00:00:02"
+      - action: homeassistant.update_entity
+        target:
+          entity_id: sensor.bee_dashcam_telemetry
+
+  - id: bee_dashcam_auto_day_night_exposure
+    alias: Bee Dashcam Auto Day/Night Exposure
+    description: Update Bee camera Day/Night exposure profile automatically at sunrise and sunset.
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: sun.sun
+        to:
+          - above_horizon
+          - below_horizon
+    conditions:
+      - condition: state
+        entity_id: input_boolean.bee_dashcam_auto_day_night
+        state: "on"
+      - condition: state
+        entity_id: binary_sensor.bee_dashcam_online
+        state: "on"
+    actions:
+      - action: rest_command.bee_dashcam_push_config
+
+  - id: bee_dashcam_wifi_scan_handler
+    alias: Bee Dashcam Wi-Fi Scan & Populate List
+    description: Run 2-pass ~6s Wi-Fi scan on Bee and populate Discovered Networks dropdown.
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: input_button.bee_dashcam_scan_wifi
+    conditions:
+      - condition: state
+        entity_id: binary_sensor.bee_dashcam_online
+        state: "on"
+    actions:
+      - action: input_select.set_options
+        target:
+          entity_id: input_select.bee_dashcam_wifi_found
+        data:
+          options:
+            - "Scanning nearby Wi-Fi (~6s)..."
+      - action: rest_command.bee_dashcam_scan_wifi
+      - delay: "00:00:01"
+      - action: homeassistant.update_entity
+        target:
+          entity_id: sensor.bee_dashcam_telemetry
+      - delay: "00:00:02"
+      - if:
+          - condition: template
+            value_template: "{{ (state_attr('sensor.bee_dashcam_telemetry', 'wifi_scan_options') | default([], true)) | length > 0 }}"
+        then:
+          - action: input_select.set_options
+            target:
+              entity_id: input_select.bee_dashcam_wifi_found
+            data:
+              options: "{{ state_attr('sensor.bee_dashcam_telemetry', 'wifi_scan_options') }}"
+        else:
+          - action: input_select.set_options
+            target:
+              entity_id: input_select.bee_dashcam_wifi_found
+            data:
+              options:
+                - "No networks found — Tap Scan again"
+
+  - id: bee_dashcam_wifi_sync_dropdown
+    alias: Bee Dashcam Sync Wi-Fi Dropdown
+    description: Auto-populate Discovered Networks whenever cached Wi-Fi scan results arrive.
+    mode: restart
+    triggers:
+      - trigger: state
+        entity_id: sensor.bee_dashcam_telemetry
+        attribute: wifi_scanned_at
+    conditions:
+      - condition: template
+        value_template: "{{ (state_attr('sensor.bee_dashcam_telemetry', 'wifi_scan_options') | default([], true)) | length > 0 }}"
+    actions:
+      - action: input_select.set_options
+        target:
+          entity_id: input_select.bee_dashcam_wifi_found
+        data:
+          options: "{{ state_attr('sensor.bee_dashcam_telemetry', 'wifi_scan_options') }}"
+
+  - id: bee_dashcam_wifi_select_fills_ssid
+    alias: Bee Dashcam Populate SSID From Selection
+    description: Copy selected scanned SSID into New Wi-Fi SSID text field.
+    mode: restart
+    triggers:
+      - trigger: state
+        entity_id: input_select.bee_dashcam_wifi_found
+    conditions:
+      - condition: template
+        value_template: "{{ '  |  ' in states('input_select.bee_dashcam_wifi_found') }}"
+    actions:
+      - action: input_text.set_value
+        target:
+          entity_id: input_text.bee_dashcam_wifi_ssid
+        data:
+          value: "{{ states('input_select.bee_dashcam_wifi_found').split('  |  ')[0] | trim }}"
+
+  - id: bee_dashcam_wifi_apply
+    alias: Bee Dashcam Apply Wi-Fi Update
+    description: Require safety unlock, push new Wi-Fi SSID/PSK with rollback, and clear password field.
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: input_button.bee_dashcam_apply_wifi
+    actions:
+      - if:
+          - condition: not
+            conditions:
+              - condition: state
+                entity_id: input_boolean.bee_dashcam_safety_unlock
+                state: "on"
+        then:
+          - action: persistent_notification.create
+            data:
+              title: "Bee Dashcam Safety Guard Locked"
+              notification_id: bee_dashcam_safety_reminder
+              message: "Enable 'Unlock Destructive Actions (60s)' before applying a new Wi-Fi network."
+        else:
+          - if:
+              - condition: state
+                entity_id: binary_sensor.bee_dashcam_online
+                state: "on"
+              - condition: template
+                value_template: >-
+                  {{ (states('input_text.bee_dashcam_wifi_ssid') | trim | length) > 0
+                     and (states('input_text.bee_dashcam_wifi_psk') | length) >= 8 }}
+            then:
+              - action: rest_command.bee_dashcam_update_wifi
+              - action: input_text.set_value
+                target:
+                  entity_id: input_text.bee_dashcam_wifi_psk
+                data:
+                  value: ""
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: input_boolean.bee_dashcam_safety_unlock
+              - delay: "00:00:12"
+              - action: homeassistant.update_entity
+                target:
+                  entity_id: sensor.bee_dashcam_telemetry
+
+  - id: bee_dashcam_wifi_feedback_notify
+    alias: Bee Dashcam Wi-Fi Switch Confirmation
+    description: Notify on completion or automatic 45s rollback of a Wi-Fi switch.
+    mode: single
+    triggers:
+      - trigger: template
+        value_template: >-
+          {{ state_attr('sensor.bee_dashcam_telemetry', 'wifi_update_status') in ['connected', 'rolled_back'] }}
+    actions:
+      - action: persistent_notification.create
+        data:
+          title: >-
+            Bee Dashcam Wi-Fi {{ 'Connected' if state_attr('sensor.bee_dashcam_telemetry', 'wifi_update_status') == 'connected' else 'Rolled Back' }}
+          notification_id: bee_dashcam_wifi_status
+          message: "{{ state_attr('sensor.bee_dashcam_telemetry', 'wifi_update_message') }}"
+
+  - id: bee_dashcam_button_actions
+    alias: Bee Dashcam Dashboard Button Actions
+    description: Handle sync/pull, map check/update, stream restart, reboot, and status refresh buttons.
+    mode: queued
+    triggers:
+      - trigger: state
+        entity_id: input_button.bee_dashcam_sync_now
+        id: sync_now
+      - trigger: state
+        entity_id: input_button.bee_dashcam_pull_from_bee
+        id: pull_from_bee
+      - trigger: state
+        entity_id: input_button.bee_dashcam_check_maps
+        id: check_maps
+      - trigger: state
+        entity_id: input_button.bee_dashcam_update_maps
+        id: update_maps
+      - trigger: state
+        entity_id: input_button.bee_dashcam_restart_stream
+        id: restart_stream
+      - trigger: state
+        entity_id: input_button.bee_dashcam_reboot
+        id: reboot
+      - trigger: state
+        entity_id: input_button.bee_dashcam_refresh_now
+        id: refresh_now
+    actions:
+      - choose:
+          - conditions:
+              - condition: trigger
+                id: refresh_now
+            sequence:
+              - action: homeassistant.update_entity
+                target:
+                  entity_id: sensor.bee_dashcam_telemetry
+          - conditions:
+              - condition: trigger
+                id: sync_now
+              - condition: state
+                entity_id: binary_sensor.bee_dashcam_online
+                state: "on"
+            sequence:
+              - action: rest_command.bee_dashcam_push_config
+              - delay: "00:00:02"
+              - action: homeassistant.update_entity
+                target:
+                  entity_id: sensor.bee_dashcam_telemetry
+          - conditions:
+              - condition: trigger
+                id: pull_from_bee
+              - condition: state
+                entity_id: binary_sensor.bee_dashcam_online
+                state: "on"
+            sequence:
+              - action: input_text.set_value
+                target: { entity_id: input_text.bee_dashcam_label }
+                data: { value: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_label') }}" }
+              - action: input_text.set_value
+                target: { entity_id: input_text.bee_dashcam_timezone }
+                data: { value: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_timezone') }}" }
+              - action: input_select.select_option
+                target: { entity_id: input_select.bee_dashcam_mode }
+                data: { option: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_mode') }}" }
+              - action: input_select.select_option
+                target: { entity_id: input_select.bee_dashcam_orientation }
+                data: { option: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_orientation') }}" }
+              - action: input_select.select_option
+                target: { entity_id: input_select.bee_dashcam_osd_position }
+                data: { option: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_position') }}" }
+              - action: input_select.select_option
+                target: { entity_id: input_select.bee_dashcam_osd_scale }
+                data: { option: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_scale') }}" }
+              - action: input_select.select_option
+                target: { entity_id: input_select.bee_dashcam_osd_bg_style }
+                data: { option: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_bg_style') }}" }
+              - action: input_select.select_option
+                target: { entity_id: input_select.bee_dashcam_speed_unit }
+                data: { option: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_speed_unit') }}" }
+              - action: input_number.set_value
+                target: { entity_id: input_number.bee_dashcam_fps }
+                data: { value: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_fps') | int(20) }}" }
+              - action: input_number.set_value
+                target: { entity_id: input_number.bee_dashcam_bitrate_kbps }
+                data: { value: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_bitrate_kbps') | int(6000) }}" }
+              - action: input_number.set_value
+                target: { entity_id: input_number.bee_dashcam_exposure_comp }
+                data: { value: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_exposure_comp') | int(0) }}" }
+              - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_enabled') else 'turn_off' }}"
+                target: { entity_id: input_boolean.bee_dashcam_osd_enabled }
+              - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_show_datetime') else 'turn_off' }}"
+                target: { entity_id: input_boolean.bee_dashcam_osd_datetime }
+              - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_24h') else 'turn_off' }}"
+                target: { entity_id: input_boolean.bee_dashcam_osd_24h }
+              - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_show_speed') else 'turn_off' }}"
+                target: { entity_id: input_boolean.bee_dashcam_osd_speed }
+              - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_show_limit') else 'turn_off' }}"
+                target: { entity_id: input_boolean.bee_dashcam_osd_limit }
+              - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_show_street') else 'turn_off' }}"
+                target: { entity_id: input_boolean.bee_dashcam_osd_street }
+              - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_show_coords') else 'turn_off' }}"
+                target: { entity_id: input_boolean.bee_dashcam_osd_coords }
+              - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_speed_alert') else 'turn_off' }}"
+                target: { entity_id: input_boolean.bee_dashcam_osd_speed_alert }
+              - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_thermal_guard_enabled') else 'turn_off' }}"
+                target: { entity_id: input_boolean.bee_dashcam_thermal_guard }
+          - conditions:
+              - condition: trigger
+                id: check_maps
+              - condition: state
+                entity_id: binary_sensor.bee_dashcam_online
+                state: "on"
+            sequence:
+              - action: rest_command.bee_dashcam_check_maps
+              - delay: "00:00:03"
+              - action: homeassistant.update_entity
+                target:
+                  entity_id: sensor.bee_dashcam_telemetry
+          - conditions:
+              - condition: trigger
+                id: update_maps
+              - condition: state
+                entity_id: binary_sensor.bee_dashcam_online
+                state: "on"
+            sequence:
+              - action: rest_command.bee_dashcam_update_maps
+              - delay: "00:00:03"
+              - action: homeassistant.update_entity
+                target:
+                  entity_id: sensor.bee_dashcam_telemetry
+          - conditions:
+              - condition: trigger
+                id: restart_stream
+              - condition: state
+                entity_id: binary_sensor.bee_dashcam_online
+                state: "on"
+            sequence:
+              - action: rest_command.bee_dashcam_restart_stream
+              - delay: "00:00:05"
+              - action: homeassistant.update_entity
+                target:
+                  entity_id: sensor.bee_dashcam_telemetry
+          - conditions:
+              - condition: trigger
+                id: reboot
+            sequence:
+              - if:
+                  - condition: not
+                    conditions:
+                      - condition: state
+                        entity_id: input_boolean.bee_dashcam_safety_unlock
+                        state: "on"
+                then:
+                  - action: persistent_notification.create
+                    data:
+                      title: "Bee Dashcam Safety Guard Locked"
+                      notification_id: bee_dashcam_safety_reminder
+                      message: "Enable 'Unlock Destructive Actions (60s)' before rebooting the Bee."
+                else:
+                  - if:
+                      - condition: state
+                        entity_id: binary_sensor.bee_dashcam_online
+                        state: "on"
+                    then:
+                      - action: rest_command.bee_dashcam_reboot
+                      - action: input_boolean.turn_off
+                        target:
+                          entity_id: input_boolean.bee_dashcam_safety_unlock
+                      - delay: "00:00:05"
+                      - action: homeassistant.update_entity
+                        target:
+                          entity_id: sensor.bee_dashcam_telemetry
+
+  - id: bee_dashcam_scheduled_map_maintenance
+    alias: Bee Dashcam Scheduled Map Maintenance
+    description: Weekly or Monthly Geofabrik map check and optional auto-update while online.
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.bee_dashcam_online
+        to: "on"
+        for: "00:00:30"
+      - trigger: time
+        at: "09:00:00"
+    conditions:
+      - condition: state
+        entity_id: binary_sensor.bee_dashcam_online
+        state: "on"
+      - condition: not
+        conditions:
+          - condition: state
+            entity_id: input_select.bee_dashcam_map_schedule
+            state: Manual
+      - condition: template
+        value_template: >-
+          {% set status = state_attr('sensor.bee_dashcam_telemetry', 'map_update_status') | default('idle', true) %}
+          {% if status in ['downloading', 'building'] %}
+            false
+          {% else %}
+            {% set sched = states('input_select.bee_dashcam_map_schedule') %}
+            {% set max_age = 7 * 86400 if sched == 'Weekly' else 30 * 86400 %}
+            {% set bdate = state_attr('sensor.bee_dashcam_telemetry', 'map_build_date') %}
+            {% set built_ts = as_timestamp(bdate, 0) %}
+            {{ built_ts == 0 or (now().timestamp() - built_ts) >= max_age }}
+          {% endif %}
+    actions:
+      - action: rest_command.bee_dashcam_check_maps
+      - delay: "00:00:05"
+      - action: homeassistant.update_entity
+        target:
+          entity_id: sensor.bee_dashcam_telemetry
+      - if:
+          - condition: state
+            entity_id: input_boolean.bee_dashcam_map_auto_update
+            state: "on"
+          - condition: state
+            entity_id: binary_sensor.bee_dashcam_map_update_available
+            state: "on"
+        then:
+          - action: rest_command.bee_dashcam_update_maps
+          - delay: "00:00:03"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.bee_dashcam_telemetry
+
+  - id: bee_dashcam_soc_temp_alert
+    alias: Bee Dashcam SoC High Temperature Alert
+    description: Alert when the dashcam SoC exceeds 85 C for 2 minutes.
+    mode: single
+    triggers:
+      - trigger: numeric_state
+        entity_id: sensor.bee_dashcam_soc_temp
+        above: 85
+        for: "00:02:00"
+    actions:
+      - action: persistent_notification.create
+        data:
+          title: "Bee Dashcam High SoC Temperature"
+          notification_id: bee_dashcam_soc_temp_alert
+          message: >-
+            SoC temperature is {{ states('sensor.bee_dashcam_soc_temp') }} °C
+            near {{ states('sensor.bee_dashcam_last_location') }}.
+      # Optional mobile push: uncomment and set your notify target service.
+      # - action: notify.mobile_app_your_phone
+      #   data:
+      #     title: "Bee Dashcam High SoC Temperature"
+      #     message: "SoC is {{ states('sensor.bee_dashcam_soc_temp') }} °C"

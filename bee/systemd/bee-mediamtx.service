@@ -1,0 +1,13 @@
+[Unit]
+Description=Bee MediaMTX RTSP Server
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/data/bee-onvif
+ExecStart=/data/bee-onvif/mediamtx /data/bee-onvif/mediamtx.yml
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=Bee ONVIF Dashcam Streamer & HA API
+After=network-online.target depthai_gate.service hivemapper-data-logger.service bee-mediamtx.service
+Wants=bee-mediamtx.service depthai_gate.service hivemapper-data-logger.service
+
+[Service]
+Type=simple
+WorkingDirectory=/data/bee-onvif
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/usr/bin/python3 -u /data/bee-onvif/bee_main.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

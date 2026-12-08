@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Atomic configuration & credential persistence for bee-onvif-dashcam.
+
+Architectural Context:
+    Stores runtime stream settings, OSD layout options, timezone/units, map
+    region preference, and auto-generated credentials on the writable /data
+    partition of the Hivemapper Bee (since the root filesystem is read-only).
+
+Purpose:
+    Provides thread-safe configuration access with schema coercion and atomic
+    temp-file + fsync + replace writes so ignition-off power cuts never corrupt
+    device settings or credentials.
+
+Design Decisions:
+    - Generates cryptographically random 128-bit `api_token` and 16-character
+      `onvif_pass` on first launch rather than shipping default passwords.
+    - Enforces mode/range bounds on every write so malformed Home Assistant or
+      API inputs cannot crash the DepthAI pipeline.
+"""
+
+import hashlib
+import json
+import os
+import secrets
+import threading
+from typing import Any, Dict
+
+DEFAULT_CONFIG_PATH = "/data/bee-onvif/config.json"
+
+_HASH_EXCLUDED = {
+    "api_token",
+    "onvif_pass",
+    "onvif_user",
+    "onvif_port",
+    "onvif_enable_port_80",
+    "api_port",
+    "rtsp_port",
+}
+
+DEFAULTS: Dict[str, Any] = {
+    "label": "Front Dashcam",
+    "mode": "1080p_osd",
+    "fps": 20,
+    "bitrate_kbps": 6000,
+    "sub_bitrate_kbps": 500,
+    "osd_enabled": True,
+    "osd_show_datetime": True,
+    "osd_24h": True,
+    "osd_show_speed": True,
+    "osd_show_limit": True,
+    "osd_show_street": True,
+    "osd_show_coords": True,
+    "osd_speed_alert": False,
+    "osd_position": "top_left",
+    "osd_scale": "medium",
+    "osd_bg_style": "translucent",
+    "orientation": "normal",
+    "timezone": "UTC",
+    "speed_unit": "km/h",
+    "map_region": "au-all",
+    "exposure_profile": "day",
+    "exposure_comp": 0,
+    "thermal_guard_enabled": True,
+    "onvif_user": "protect",
+    "onvif_port": 8080,
+    "onvif_enable_port_80": True,
+    "api_port": 8085,
+    "rtsp_port": 8554,
+}
+
+
+class ConfigStore:
+    """Thread-safe JSON config store with atomic temp+fsync+replace writes."""
+
+    def __init__(self, path: str = DEFAULT_CONFIG_PATH) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+        self._cfg: Dict[str, Any] = {}
+        self.load_or_init()
+
+    def load_or_init(self) -> Dict[str, Any]:
+        """Load config.json from disk, backfilling defaults and credentials."""
+        with self._lock:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            data: Dict[str, Any] = {}
+            if os.path.exists(self.path):
+                with open(self.path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+
+            changed = False
+            for k, v in DEFAULTS.items():
+                if k not in data:
+                    data[k] = v
+                    changed = True
+
+            if not data.get("api_token"):
+                data["api_token"] = secrets.token_hex(16)
+                changed = True
+
+            if not data.get("onvif_pass"):
+                alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789"
+                data["onvif_pass"] = "".join(secrets.choice(alphabet) for _ in range(16))
+                changed = True
+
+            self._cfg = data
+            if changed or not os.path.exists(self.path):
+                self._write_atomic(data)
+            return dict(self._cfg)
+
+    def _write_atomic(self, data: Dict[str, Any]) -> None:
+        tmp_path = f"{self.path}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, self.path)
+
+    def get(self) -> Dict[str, Any]:
+        """Return a shallow copy of the active configuration."""
+        with self._lock:
+            return dict(self._cfg)
+
+    def get_config_hash(self) -> str:
+        """Return an 8-char SHA-256 checksum over canonical user-facing settings."""
+        with self._lock:
+            subset = {k: v for k, v in self._cfg.items() if k not in _HASH_EXCLUDED}
+        canonical = json.dumps(subset, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest()[:8]
+
+    def update(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        """Validate, coerce, merge, and atomically persist configuration updates."""
+        with self._lock:
+            merged = dict(self._cfg)
+            for k, v in patch.items():
+                if k in DEFAULTS:
+                    merged[k] = self._coerce(k, v)
+            self._cfg = merged
+            self._write_atomic(merged)
+            return dict(self._cfg)
+
+    @staticmethod
+    def _coerce(key: str, val: Any) -> Any:
+        if key in (
+            "osd_enabled",
+            "osd_show_datetime",
+            "osd_24h",
+            "osd_show_speed",
+            "osd_show_limit",
+            "osd_show_street",
+            "osd_show_coords",
+            "osd_speed_alert",
+            "thermal_guard_enabled",
+            "onvif_enable_port_80",
+        ):
+            if isinstance(val, str):
+                return val.strip().lower() in ("1", "true", "yes", "on")
+            return bool(val)
+        if key in ("fps", "bitrate_kbps", "sub_bitrate_kbps", "exposure_comp"):
+            iv = int(round(float(val)))
+            if key == "fps":
+                return max(5, min(30, iv))
+            if key == "bitrate_kbps":
+                return max(1000, min(16000, iv))
+            if key == "sub_bitrate_kbps":
+                return max(200, min(2000, iv))
+            if key == "exposure_comp":
+                return max(-4, min(4, iv))
+        if key == "mode":
+            s = str(val).strip().lower()
+            return s if s in ("1080p_osd", "1440p_osd", "720p_osd", "4k_pure") else "1080p_osd"
+        if key == "osd_position":
+            s = str(val).strip().lower()
+            return s if s in ("top_left", "bottom_left") else "top_left"
+        if key == "osd_scale":
+            s = str(val).strip().lower()
+            return s if s in ("small", "medium", "large") else "medium"
+        if key == "osd_bg_style":
+            s = str(val).strip().lower()
+            return s if s in ("translucent", "solid", "minimal") else "translucent"
+        if key == "orientation":
+            s = str(val).strip().lower()
+            return s if s in ("normal", "rotate_180") else "normal"
+        if key == "exposure_profile":
+            s = str(val).strip().lower()
+            return s if s in ("day", "night") else "day"
+        if key == "speed_unit":
+            s = str(val).strip().lower()
+            return "mph" if s == "mph" else "km/h"
+        if key == "timezone":
+            tz = str(val).strip()[:64]
+            if not tz or ".." in tz or tz.startswith("/"):
+                return "UTC"
+            return tz
+        if key == "map_region":
+            reg = str(val).strip().lower()[:128]
+            return reg or "au-all"
+        if key == "label":
+            return str(val).strip()[:40] or "Front Dashcam"
+        return val
