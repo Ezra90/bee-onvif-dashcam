@@ -29,6 +29,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from config_store import ConfigStore
+from lpr_ocr import PlateVoteTracker
 
 DEFAULT_LABELS: Tuple[str, ...] = (
     "face",
@@ -173,6 +174,11 @@ class AiEngine:
         self._win_start = time.monotonic()
         self._win_frames = 0
         self._ai_fps = 0.0
+        self._lpr_tracker = PlateVoteTracker()
+        self._lpr_loaded = False
+        self._lpr_model_path = ""
+        self._lpr_error = ""
+        self._lpr_reads = 0
 
     def mark_pipeline_state(
         self,
@@ -194,6 +200,60 @@ class AiEngine:
                 self._ai_fps = 0.0
                 self._win_frames = 0
                 self._win_start = time.monotonic()
+
+    def mark_lpr_state(
+        self,
+        loaded: bool,
+        model_path: str = "",
+        error: str = "",
+    ) -> None:
+        """Update Stage-2 LPR OCR recognizer state when the pipeline loads or stops."""
+        with self._lock:
+            self._lpr_loaded = bool(loaded)
+            if model_path:
+                self._lpr_model_path = model_path
+            self._lpr_error = error
+            if not loaded:
+                self._lpr_tracker.clear_tracks()
+
+    def needs_lpr_read(self, track_id: int, now_ts: Optional[float] = None) -> bool:
+        """Return True if `track_id` still benefits from additional plate OCR samples."""
+        return self._lpr_tracker.needs_read(track_id, now_ts=now_ts)
+
+    def record_plate_read(
+        self,
+        track_id: int,
+        plate_text: str,
+        confidence: float,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[str, float]:
+        """Vote on an OCR read and propagate locked plates onto plate + vehicle tracks."""
+        locked_plate, locked_conf = self._lpr_tracker.record_vote(
+            track_id, plate_text, confidence, now_ts=now_ts
+        )
+        with self._lock:
+            if plate_text:
+                self._lpr_reads += 1
+            if not locked_plate:
+                return "", 0.0
+            plate_tr = self._tracks.get(int(track_id))
+            if plate_tr is not None:
+                plate_tr["plate_text"] = locked_plate
+                plate_tr["plate_confidence"] = locked_conf
+                px1, py1, px2, py2 = plate_tr["bbox"]
+                cx = (float(px1) + float(px2)) * 0.5
+                cy = (float(py1) + float(py2)) * 0.5
+                # Attach plate onto enclosing vehicle track so Protect Known Vehicles links both.
+                for veh in self._tracks.values():
+                    if veh.get("protect_class") != "vehicle":
+                        continue
+                    vx1, vy1, vx2, vy2 = veh["bbox"]
+                    if float(vx1) <= cx <= float(vx2) and float(vy1) <= cy <= float(vy2):
+                        cur_conf = float(veh.get("plate_confidence", 0.0))
+                        if locked_conf >= cur_conf or not veh.get("plate_text"):
+                            veh["plate_text"] = locked_plate
+                            veh["plate_confidence"] = locked_conf
+        return locked_plate, locked_conf
 
     def ingest(
         self,
@@ -285,6 +345,10 @@ class AiEngine:
                     tr["last_seen"] = wall_now
                     tr["last_seen_mono"] = t_now
                     matched_tids.add(best_tid)
+                    locked_p, locked_c = self._lpr_tracker.get_locked(best_tid, now_ts=t_now)
+                    if locked_p:
+                        tr["plate_text"] = locked_p
+                        tr["plate_confidence"] = locked_c
                 else:
                     tid = self._next_track_id
                     self._next_track_id += 1
@@ -314,7 +378,7 @@ class AiEngine:
         )
         out: List[Dict[str, Any]] = []
         for tr in ordered[:16]:
-            out.append({
+            item: Dict[str, Any] = {
                 "track_id": tr["track_id"],
                 "protect_class": tr["protect_class"],
                 "raw_label": tr["raw_label"],
@@ -322,7 +386,11 @@ class AiEngine:
                 "bbox": list(tr["bbox"]),
                 "first_seen": tr["first_seen"],
                 "last_seen": tr["last_seen"],
-            })
+            }
+            if tr.get("plate_text"):
+                item["plate_text"] = str(tr["plate_text"])
+                item["plate_confidence"] = float(tr.get("plate_confidence", 0.0))
+            out.append(item)
         return out
 
     def get_active_tracks(self, now_ts: Optional[float] = None) -> List[Dict[str, Any]]:
@@ -366,4 +434,12 @@ class AiEngine:
                 "active_tracks": tracks,
                 "total_detections": self._total_detections,
                 "last_detection_at": self._last_detection_at,
+                "lpr": {
+                    "enabled": bool(cfg.get("lpr_ocr_enabled", True)),
+                    "loaded": self._lpr_loaded,
+                    "model_path": self._lpr_model_path or str(cfg.get("lpr_model_path", "")),
+                    "error": self._lpr_error,
+                    "reads": self._lpr_reads,
+                    "recent_plates": self._lpr_tracker.get_recent_plates(),
+                },
             }

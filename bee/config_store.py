@@ -37,8 +37,10 @@ VIDEO_QUALITIES = ("high", "balanced", "cellular")
 
 # Per-mode encoder profile: sustainable frame rate plus main-stream bitrate
 # (kbps) for each quality tier. Values sit inside the _coerce() bounds.
+# With stereo OV9282 FSYNC peers set to `THE_800_P` and stock telemetry daemons
+# trimmed (`--profile protect`), `4k_pure` runs smoothly at 24 fps (`~72.7 C`).
 MODE_QUALITY_PRESETS: Dict[str, Dict[str, int]] = {
-    "4k_pure": {"fps": 30, "high": 16000, "balanced": 12000, "cellular": 6000},
+    "4k_pure": {"fps": 24, "high": 18000, "balanced": 11000, "cellular": 6000},
     "1440p_osd": {"fps": 15, "high": 10000, "balanced": 8000, "cellular": 4000},
     "1080p_osd": {"fps": 20, "high": 8000, "balanced": 6000, "cellular": 3000},
     "720p_osd": {"fps": 30, "high": 5500, "balanced": 4000, "cellular": 2000},
@@ -59,6 +61,7 @@ _HASH_EXCLUDED = {
     "onvif_enable_port_80",
     "api_port",
     "rtsp_port",
+    "aiport_https_port",
 }
 
 DEFAULTS: Dict[str, Any] = {
@@ -94,7 +97,13 @@ DEFAULTS: Dict[str, Any] = {
     "ai_enabled": True,
     "ai_confidence": 0.35,
     "ai_model_path": "/data/zoo_v2/privacy.blob",
-    "lpr_shutter_limit_us": 8000,
+    "lpr_ocr_enabled": True,
+    "lpr_model_path": "/data/bee-onvif/lpr_ocr.onnx",
+    "lpr_shutter_limit_us": 4000,
+    "aiport_enabled": True,
+    "aiport_hostname": "Bee-AI-Port",
+    "aiport_https_port": 443,
+    "aiport_controller_host": "",
     "onvif_user": "protect",
     "onvif_port": 8080,
     "onvif_enable_port_80": True,
@@ -202,6 +211,8 @@ class ConfigStore:
             "onvif_events_enabled",
             "imu_trigger_enabled",
             "ai_enabled",
+            "lpr_ocr_enabled",
+            "aiport_enabled",
             "onvif_enable_port_80",
         ):
             if isinstance(val, str):
@@ -211,12 +222,12 @@ class ConfigStore:
             return round(max(0.15, min(3.0, float(val))), 2)
         if key == "ai_confidence":
             return round(max(0.15, min(0.90, float(val))), 2)
-        if key in ("fps", "bitrate_kbps", "sub_bitrate_kbps", "exposure_comp", "event_hold_s", "lpr_shutter_limit_us"):
+        if key in ("fps", "bitrate_kbps", "sub_bitrate_kbps", "exposure_comp", "event_hold_s", "lpr_shutter_limit_us", "aiport_https_port"):
             iv = int(round(float(val)))
             if key == "fps":
                 return max(5, min(30, iv))
             if key == "bitrate_kbps":
-                return max(1000, min(16000, iv))
+                return max(1000, min(24000, iv))
             if key == "sub_bitrate_kbps":
                 return max(200, min(2000, iv))
             if key == "exposure_comp":
@@ -225,10 +236,24 @@ class ConfigStore:
                 return max(5, min(60, iv))
             if key == "lpr_shutter_limit_us":
                 return max(0, min(33000, iv))
+            if key == "aiport_https_port":
+                return max(1, min(65535, iv))
+        if key == "aiport_hostname":
+            return str(val).strip()[:40] or "Bee-AI-Port"
+        if key == "aiport_controller_host":
+            host = str(val).strip()[:128]
+            if not host or any(c.isspace() for c in host) or "/" in host or ".." in host:
+                return ""
+            return host
         if key == "ai_model_path":
             path = str(val).strip()[:256]
             if not path or ".." in path:
                 return "/data/zoo_v2/privacy.blob"
+            return path
+        if key == "lpr_model_path":
+            path = str(val).strip()[:256]
+            if not path or ".." in path:
+                return "/data/bee-onvif/lpr_ocr.onnx"
             return path
         if key == "mode":
             s = str(val).strip().lower()

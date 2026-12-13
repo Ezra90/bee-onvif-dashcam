@@ -17,9 +17,20 @@ views:
         cards:
           - type: markdown
             content: |
-              ## {{ states('input_text.bee_dashcam_label') | default('Front Dashcam', true) }} · Local ONVIF & RTSP Dashcam
-              **Local Loop:** Bee (`{{ states('input_text.bee_dashcam_host') }}`) → ONVIF `:80`/`:8080` & RTSP TCP `:8554/main` → Local NVR / UniFi Protect.
-              **Sync:** {{ states('sensor.bee_dashcam_config_sync') }} (`{{ state_attr('sensor.bee_dashcam_config_sync', 'config_hash') | default('--') }}`) · **Last ACK:** {{ states('sensor.bee_dashcam_last_event') }}
+              ## {{ states('input_text.bee_dashcam_label') | default('Front Dashcam', true) }} · Bee AI Dashcam
+              **Mode:** {{ state_attr('sensor.bee_dashcam_telemetry', 'mode') | default('4k_pure') }} · **Protect AI Port:** {{ 'Connected' if is_state('binary_sensor.bee_dashcam_aiport_connected', 'on') else 'Disconnected / ONVIF' }} (`{{ state_attr('sensor.bee_dashcam_aiport_events', 'controller') | default('--') }}`)
+              **Sync:** {{ states('sensor.bee_dashcam_config_sync') }} (`{{ state_attr('sensor.bee_dashcam_config_sync', 'config_hash') | default('--') }}`) · **Last Plate:** {{ states('sensor.bee_dashcam_lpr_last_plate') }} ({{ state_attr('sensor.bee_dashcam_lpr_last_plate', 'reads') | default(0) }} reads)
+
+      - type: grid
+        title: Stream Modes & Thermal Guide
+        column_span: 4
+        columns: 1
+        cards:
+          - type: markdown
+            content: |
+              **UniFi Protect AI Port (`4k_pure`):** Pure 4K24 hardware H.264 High (`VBR`, zero burned-in OSD) + on-VPU YOLO (`person`, `vehicle`, `face`, `licensePlate`) + on-demand 4K neural LPR OCR (`~72–73 °C` SoC with stock logger/Redis trimmed).
+              **Generic ONVIF NVR (`_osd` modes):** Standard ONVIF Profile S + RTSP + PullPoint IMU events with burned-in GPS/speed/street OSD (requires `hivemapper-data-logger` + `redis`).
+              **Thermal Guard (`90 °C`):** Passive DVFS starts at `80 °C`; `90 °C` steps `_pure` to zero-OSD `1080p_pure @ 15 fps` (`78 °C` recovery; `100 °C` critical).
 
       - type: grid
         title: Live Ignition & Stream KPIs
@@ -63,12 +74,35 @@ views:
               {% if not is_state('binary_sensor.bee_dashcam_online', 'on') %}grey
               {% else %}
                 {% set t = states('sensor.bee_dashcam_soc_temp') | float(0) %}
-                {{ 'green' if t < 65 else ('amber' if t < 80 else 'red') }}
+                {{ 'green' if t < 75 else ('amber' if t < 88 else 'red') }}
               {% endif %}
             layout: vertical
             tap_action:
               action: more-info
               entity: sensor.bee_dashcam_soc_temp
+
+          - type: custom:mushroom-template-card
+            primary: >-
+              {% if is_state('binary_sensor.bee_dashcam_online', 'on') %}
+                {{ states('sensor.bee_dashcam_ai_fps') }} AI fps
+              {% else %}
+                -- AI fps
+              {% endif %}
+            secondary: >-
+              {% if is_state('binary_sensor.bee_dashcam_online', 'on') %}
+                Plate: {{ states('sensor.bee_dashcam_lpr_last_plate') }} · {{ state_attr('sensor.bee_dashcam_aiport_events', 'state') | default(states('sensor.bee_dashcam_aiport_events')) }} ev
+              {% else %}
+                VPU AI + LPR paused
+              {% endif %}
+            icon: mdi:brain
+            icon_color: >-
+              {% if is_state('binary_sensor.bee_dashcam_aiport_connected', 'on') %}blue
+              {% elif is_state('binary_sensor.bee_dashcam_online', 'on') %}purple
+              {% else %}grey{% endif %}
+            layout: vertical
+            tap_action:
+              action: more-info
+              entity: sensor.bee_dashcam_lpr_last_plate
 
           - type: custom:mushroom-template-card
             primary: >-
@@ -131,6 +165,35 @@ views:
             aspect_ratio: "16:9"
 
       - type: grid
+        title: UniFi Protect AI Port & 4K LPR
+        column_span: 2
+        columns: 1
+        cards:
+          - type: entities
+            show_header_toggle: false
+            entities:
+              - entity: input_boolean.bee_dashcam_aiport_enabled
+                name: UniFi Protect AI Port Mode
+              - entity: input_boolean.bee_dashcam_ai_enabled
+                name: On-Device VPU AI
+              - entity: input_boolean.bee_dashcam_lpr_ocr_enabled
+                name: 4K License Plate OCR
+              - entity: input_number.bee_dashcam_ai_confidence
+                name: AI Confidence Threshold
+              - entity: input_number.bee_dashcam_lpr_shutter_limit_us
+                name: Daytime LPR Shutter Cap (µs)
+              - entity: binary_sensor.bee_dashcam_aiport_connected
+                name: Protect AI Port Connected
+              - entity: sensor.bee_dashcam_aiport_events
+                name: Protect AI Events Emitted
+              - entity: sensor.bee_dashcam_lpr_last_plate
+                name: Last Read Plate
+              - type: attribute
+                entity: sensor.bee_dashcam_lpr_last_plate
+                attribute: reads
+                name: Total Plate Reads
+
+      - type: grid
         title: OSD Overlay Controls
         column_span: 2
         columns: 1
@@ -188,7 +251,7 @@ views:
               - entity: input_number.bee_dashcam_exposure_comp
                 name: Exposure Comp (EV)
               - entity: input_boolean.bee_dashcam_thermal_guard
-                name: Thermal Auto-Throttle (82 °C)
+                name: Thermal Auto-Throttle (90 °C)
               - entity: input_boolean.bee_dashcam_onvif_events
                 name: ONVIF Motion Events
               - entity: input_boolean.bee_dashcam_imu_trigger

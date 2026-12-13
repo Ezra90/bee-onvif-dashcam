@@ -124,6 +124,14 @@ def main() -> int:
     wifi = data.get("wifi") or {}
     events = data.get("events") or {}
     onvif = data.get("onvif") or {}
+    ai = data.get("ai") or {}
+    lpr = ai.get("lpr") or {}
+    recent_plates = lpr.get("recent_plates") or []
+    top_plate = recent_plates[0] if recent_plates and isinstance(recent_plates[0], dict) else {}
+    aiport = data.get("aiport") or {}
+    paired = aiport.get("paired_cameras") or []
+    first_cam = paired[0] if paired and isinstance(paired[0], dict) else {}
+    first_relay = first_cam.get("relay") or {}
     last_act = data.get("last_action") or {}
     scan_list = wifi.get("scan_results") or []
     scan_options = [str(item.get("label")) for item in scan_list if isinstance(item, dict) and item.get("label")]
@@ -177,10 +185,36 @@ def main() -> int:
         "cfg_auto_day_night": bool(cfg.get("auto_day_night", True)),
         "cfg_exposure_comp": cfg.get("exposure_comp", 0),
         "cfg_thermal_guard_enabled": bool(cfg.get("thermal_guard_enabled", True)),
+        "cfg_aiport_enabled": bool(cfg.get("aiport_enabled", True)),
+        "cfg_ai_enabled": bool(cfg.get("ai_enabled", True)),
+        "cfg_ai_confidence": cfg.get("ai_confidence", 0.35),
+        "cfg_lpr_ocr_enabled": bool(cfg.get("lpr_ocr_enabled", True)),
+        "cfg_lpr_shutter_limit_us": cfg.get("lpr_shutter_limit_us", 4000),
         "cfg_onvif_events_enabled": bool(cfg.get("onvif_events_enabled", True)),
         "cfg_imu_trigger_enabled": bool(cfg.get("imu_trigger_enabled", True)),
         "cfg_imu_threshold_g": cfg.get("imu_threshold_g", 0.65),
         "cfg_event_hold_s": cfg.get("event_hold_s", 15),
+        # On-VPU AI + Stage-2 Neural LPR telemetry
+        "ai_loaded": bool(ai.get("model_loaded", False)),
+        "ai_fps": ai.get("ai_fps", 0.0),
+        "ai_total_detections": ai.get("total_detections", 0),
+        "ai_active_count": ai.get("active_count", 0),
+        "lpr_loaded": bool(lpr.get("loaded", False)),
+        "lpr_reads": lpr.get("reads", 0),
+        "lpr_error": lpr.get("error", ""),
+        "lpr_recent_plates": recent_plates,
+        "lpr_last_plate": str(top_plate.get("plate") or ""),
+        "lpr_last_plate_conf": top_plate.get("confidence", 0.0),
+        # UniFi Protect AI Port X telemetry
+        "aiport_adopted": bool(aiport.get("adopted", False)),
+        "aiport_connected": bool(aiport.get("connected", False)),
+        "aiport_authenticated": bool(aiport.get("authenticated", False)),
+        "aiport_controller": aiport.get("controller_host", ""),
+        "aiport_mac": aiport.get("mac", ""),
+        "aiport_events_emitted": aiport.get("events_emitted", 0),
+        "aiport_paired_count": len(paired),
+        "aiport_active_sinks": first_relay.get("active_sinks") or [],
+        "aiport_last_error": aiport.get("last_error", ""),
         # ONVIF event & IMU detector telemetry
         "motion_active": bool(events.get("motion_active", False)),
         "imu_available": bool(events.get("imu_available", False)),

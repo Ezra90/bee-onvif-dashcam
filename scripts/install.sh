@@ -18,6 +18,8 @@ Usage: ./scripts/install.sh [OPTIONS]
 Options:
   --host <ip>          Bee SSH IP/hostname (default: 192.168.0.10)
   --user <user>        SSH username (default: root)
+  --profile <mode>     Deployment profile: 'protect' (default, 4k_pure + AI Port, stops unused logger/Redis)
+                       or 'onvif' (generic NVR + burned-in GPS/speed/street OSD)
   --region <preset>    Initial Geofabrik region to build (e.g. au-qld, au-all, nz, uk, us-california, none)
   --timezone <tz>      Initial OSD timezone (e.g. Australia/Brisbane, America/New_York, UTC)
   --unit <km/h|mph>    Initial OSD speed unit (default: km/h)
@@ -27,6 +29,7 @@ EOF
 
 BEE_HOST="192.168.0.10"
 BEE_USER="root"
+PROFILE="protect"
 REGION="none"
 TIMEZONE="UTC"
 SPEED_UNIT="km/h"
@@ -35,6 +38,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --host) BEE_HOST="$2"; shift 2 ;;
     --user) BEE_USER="$2"; shift 2 ;;
+    --profile) PROFILE="$2"; shift 2 ;;
     --region) REGION="$2"; shift 2 ;;
     --timezone) TIMEZONE="$2"; shift 2 ;;
     --unit) SPEED_UNIT="$2"; shift 2 ;;
@@ -42,6 +46,11 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
   esac
 done
+
+if [[ "${PROFILE}" != "protect" && "${PROFILE}" != "onvif" ]]; then
+  echo "Invalid --profile '${PROFILE}': expected 'protect' or 'onvif'" >&2
+  exit 1
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -85,9 +94,17 @@ scp -q \
 scp -q "${REPO_DIR}/bee/systemd/10-wlp1s0f1-dhcp.network" "${SSH_TARGET}:/etc/systemd/network/"
 scp -q "${REPO_DIR}/bee/systemd/10-link-up.conf" "${SSH_TARGET}:/etc/systemd/system/wpa_supplicant.service.d/"
 
-echo "==> Disabling stock cloud/OTA services (keeping depthai_gate, data-logger, and recovery hostapd)..."
+echo "==> Disabling stock cloud/OTA services (${PROFILE} profile)..."
+PROTECT_TRIM_SVCS=""
+if [[ "${PROFILE}" == "protect" ]]; then
+  PROTECT_TRIM_SVCS="hivemapper-data-logger redis-handler redis collectd rm_vpu_daemon cpu-mem-logger ping vnstat"
+else
+  # Restore data-logger + Redis if switching back from Protect profile to ONVIF/OSD
+  ssh "${SSH_TARGET}" "for svc in hivemapper-data-logger redis-handler redis; do systemctl enable --now \"\${svc}.service\" 2>/dev/null || true; done"
+fi
+
 ssh "${SSH_TARGET}" "chmod +x /data/bee-onvif/mediamtx /data/bee-onvif/*.py && \
-  for svc in map-ai video-processor beekeeper-plugin odc-api mender-client hivemapper-folder-purger mitmproxy configurator; do \
+  for svc in map-ai video-processor beekeeper-plugin odc-api mender-client hivemapper-folder-purger mitmproxy configurator ${PROTECT_TRIM_SVCS}; do \
     systemctl disable --now \"\${svc}.service\" 2>/dev/null || true; \
   done && \
   systemctl enable wpa_supplicant.service systemd-networkd.service 2>/dev/null || true && \
@@ -96,20 +113,35 @@ ssh "${SSH_TARGET}" "chmod +x /data/bee-onvif/mediamtx /data/bee-onvif/*.py && \
   systemctl restart bee-mediamtx.service && \
   systemctl restart bee-onvif.service"
 
-echo "==> Applying initial timezone (${TIMEZONE}) & unit (${SPEED_UNIT})..."
+echo "==> Applying initial profile (${PROFILE}), timezone (${TIMEZONE}) & unit (${SPEED_UNIT})..."
 ssh "${SSH_TARGET}" "python3 -c '
 import sys, time
 sys.path.insert(0, \"/data/bee-onvif\")
 from config_store import ConfigStore
+patch = {\"timezone\": \"${TIMEZONE}\", \"speed_unit\": \"${SPEED_UNIT}\"}
+if \"${PROFILE}\" == \"protect\":
+    patch.update({
+        \"mode\": \"4k_pure\",
+        \"video_quality\": \"high\",
+        \"aiport_enabled\": True,
+        \"ai_enabled\": True,
+        \"imu_trigger_enabled\": False,
+    })
+else:
+    patch.update({
+        \"mode\": \"1080p_osd\",
+        \"video_quality\": \"balanced\",
+        \"aiport_enabled\": False,
+    })
 # Wait briefly for bee-onvif startup to initialize config.json
 for _ in range(10):
     try:
         cs = ConfigStore(\"/data/bee-onvif/config.json\")
-        cs.update({\"timezone\": \"${TIMEZONE}\", \"speed_unit\": \"${SPEED_UNIT}\"})
+        cs.update(patch)
         break
     except Exception:
         time.sleep(1)
-'"
+'" && ssh "${SSH_TARGET}" "systemctl restart bee-onvif.service"
 
 if [[ "${REGION}" != "none" ]]; then
   echo "==> Building offline OSM road & speed-limit DB for region '${REGION}'..."

@@ -1,6 +1,6 @@
 # bee-onvif-dashcam
 
-Turn a **Hivemapper / Bee Maps "Bee"** dashcam (Luxonis `OAK-SOM-Pro-S3`) into a completely self-hosted, privacy-first **ONVIF Profile S + RTSP dashcam** with a burned-in **UniFi-style GPS, street name, suburb, and posted speed-limit OSD** — zero cloud dependency, zero external USB flash drive, and full **Home Assistant** remote control.
+Turn a **Hivemapper / Bee Maps "Bee"** dashcam (Luxonis `OAK-SOM-Pro-S3`) into a standalone **4K24 UniFi Protect AI Port dashcam** with on-device VPU smart detections (`person`, `vehicle`, `face`, `licensePlate`) — or fork/configure it as a **Generic ONVIF Profile S + RTSP dashcam** with a burned-in **GPS, street name, suburb, and posted speed-limit OSD** — zero cloud dependency, zero external USB flash drive, and optional **Home Assistant** remote control.
 
 > **Topics / Tags:** `hivemapper` `beemaps` `beemapper` `hivemapper-bee` `dashcam` `unifi-protect` `onvif` `rtsp` `mediamtx` `depthai` `luxonis` `home-assistant` `osd` `gps` `openstreetmap` `geofabrik` `self-hosted`
 
@@ -54,46 +54,81 @@ flowchart LR
 
 ---
 
-## Verified Performance & Thermal Benchmarks
+### Pure Hardware VPU + On-Device AI (`_pure`, UniFi Protect AI Port Mode)
 
-Measured live on `OAK-SOM-Pro-S3` (Keem Bay ARM64, ambient indoor bench):
+| Mode & Pipeline Profile | Resolution | Measured FPS | Bitrate | VPU AI FPS | CPU (`load1`) | Thermals | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`4k_pure` (`24 fps`, Protect Trim — Default)** | `3840×2160` + `640×360` sub | **`23.47` / `23.47 fps`** | **12.14 Mbps (`VBR`)** | **9.27 fps** | **3.11** | **72.7 °C** | Active daily driver: stops unused stock logger/Redis daemons (~53.5% CPU freed), smooth 4K24 H.264 High, healthy AI |
+| **`4k_pure` (`20 fps`, Protect Trim)** | `3840×2160` + `640×360` sub | `19.93` / `19.93 fps` | 12.38 Mbps (`VBR`) | **10.92 fps** | 3.63 | **72.5 °C** | Extra AI headroom if driving in heavy urban traffic |
+| `4k_pure` (`20 fps`, Untrimmed Stock Logger/Redis) | `3840×2160` + `640×360` sub | `19.97` / `20.46 fps` | 12.53 Mbps (`VBR`) | 9.41 fps | 5.67–6.36 | 77.8–79.6 °C | Higher load/temp from `hivemapper-data-logger`, `RedisHandler`, and `redis-server` |
+| `4k_pure` (`15 fps`, `THE_400_P` FSYNC Cool Profile) | `3840×2160` + `640×360` sub | `15.0` / `15.0 fps` | 15.11 Mbps (`CBR`) | **11.9–13.6 fps** | 4.65 | **64.5 °C** | Lowest heat profile for extreme ambient temperatures |
+| `4k_pure` (`30 fps`, Untrimmed + `SCHED_RR`) | `3840×2160` + `640×360` sub | `22.4–23.9 fps` | 11.5–13.5 Mbps (`VBR`) | 5.3–7.4 fps | 8.03–9.25 | 66.2 °C *(rising)* | `SCHED_RR` on 16 `ColorCamera` threads saturates CPU and starves VPU AI |
+| `1440p_pure` (Benchmarked, Not Exposed) | `2560×1440` + `640×360` sub | `14.98` / `28.94 fps` | 5.8–10.6 Mbps | 13.6 / 5.6 fps | 9.21 (@30) | **81.1 °C** (@30) | Omitted from mode dropdown: at 15 fps it gains zero FPS/AI over 4K while cutting pixels by 56%; at 30 fps it hits passive thermal limit and starves AI to 5.6 fps |
+
+### Burned-In Telemetry OSD (`_osd`, Generic ONVIF NVR Mode, Indoor Bench)
 
 | Mode | Resolution | Measured FPS | Bitrate | SoC Temp | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`1080p_osd` (Default)** | `1920x1080` + `640x360` sub | **~14–15 fps** | 4–6 Mbps | **47–51 °C** | Crisp live OSD, ~15 °C cooler than stock daemons (~62.7 °C) |
-| **`1440p_osd`** | `2560x1440` + `640x360` sub | **~9–10 fps** | 6–8 Mbps | ~50 °C | Extra plate detail with full live OSD |
-| **`720p_osd`** | `1280x720` + `640x360` sub | **~25–30 fps** | 3–5 Mbps | ~48 °C | Highest framerate with full live OSD (also thermal-throttle fallback) |
-| **`4k_pure`** | `3840x2160` + `640x360` sub | **30.6 fps** | 12–14 Mbps | ~50 °C | Full 4K30 hardware encode without burned-in OSD |
+| **`1080p_osd` (Default ONVIF)** | `1920×1080` + `640×360` sub | **~14–15 fps** | 4–6 Mbps | **47–51 °C** | Crisp live OSD, ~15 °C cooler than stock daemons (~62.7 °C) |
+| **`1440p_osd`** | `2560×1440` + `640×360` sub | **~9–10 fps** | 6–8 Mbps | ~50 °C | Extra plate detail with full live OSD |
+| **`720p_osd`** | `1280×720` + `640×360` sub | **~25–30 fps** | 3–5 Mbps | ~48 °C | Highest framerate with full live OSD (also `_osd` thermal-throttle fallback) |
 
-> **Why `4k_osd` is Not Enabled:** Hardware inspection confirms Keem Bay exposes `/dev/video0..26` purely as ISP pipelines (no usable standalone V4L2 mem2mem H.264 encoder outside `depthai_gate`), DepthAI v2 has no hardware bitmap compositor node, mutating `frame.getData()` inside `dai.node.Script` crashes `depthai-device-kb` (`SIGSEGV`), and UniFi Protect ignores third-party RTSP/ONVIF metadata text overlays. Uncompressed 4K NV12 round-tripping across `depthai_gate` (~100–110 MB/s ceiling) measures **4.4 fps** — too low for driving — whereas `1440p_osd` / `1080p_osd` / `720p_osd` / `4k_pure` give practical speed-vs-detail choices.
+### Keem Bay SoC Thermal Operating Roadmap
+
+Inspected directly from `/sys/class/thermal/thermal_zone0..3` (`mss`, `css`, `nce`, `soc`) on this fanless aluminum/polycarbonate chassis:
+
+| Thermal Band | Trigger / Behavior | Impact / Notes |
+| :--- | :--- | :--- |
+| **`60 – 78 °C` (Optimal)** | Normal sustained operation (`4k_pure @ 24 fps` trimmed sits at `~72–73 °C` under cabin A/C) | Full `24 fps` encode + `~9–11 fps` AI with zero DVFS throttling |
+| **`80 °C` (Kernel Passive)** | Kernel `trip_point_2/3` (`passive`) begins gradual DVFS frequency scaling | Normal for passive uncooled windshields on hot sunny days; watch ambient mounting |
+| **`90 °C` (Software Thermal Guard -> `1080p_pure`)** | Sustained `>= 90 °C` for 30s steps `_pure` modes to **`1080p_pure @ 15 fps` (`4000 kbps`)**, or `_osd` modes to `720p_osd @ 10 fps` | Keeps Protect stream pure VPU HW (never injects OSD) and drops heat rapidly; restores at `<= 78 °C` for 60s |
+| **`100 °C` (Hardware Critical)** | Kernel `trip_point_3/4` (`critical`) | Immediate SoC thermal safety shutdown (`10 °C` above software guard) |
+
+> *Benchmark methodology note:* Live vehicle benchmarks vary naturally with ambient windshield sun load (e.g., hot summer sun even with cabin A/C) and live traffic scene complexity (`VBR` bitrate and YOLO post-processing rise briefly in dense traffic). Always evaluate sustained temperature and `actual_fps` after a 5+ minute drive.
+
+> **Why `4k_osd` is Not Enabled:** Hardware inspection confirms Keem Bay exposes `/dev/video0..26` purely as ISP pipelines (no usable standalone V4L2 mem2mem H.264 encoder outside `depthai_gate`), DepthAI v2 has no hardware bitmap compositor node, mutating `frame.getData()` inside `dai.node.Script` crashes `depthai-device-kb` (`SIGSEGV`), and UniFi Protect ignores third-party RTSP/ONVIF metadata text overlays. Uncompressed 4K NV12 round-tripping across `depthai_gate` (~100–110 MB/s ceiling) measures **4.4 fps** — too low for driving — whereas `4k_pure` (Protect AI Port) and `1440p_osd` / `1080p_osd` / `720p_osd` (Generic ONVIF NVRs) give practical speed-vs-detail choices.
 
 ---
 
 ## Quick Start
 
-### 1. Prerequisites
-- A Hivemapper Bee accessible over SSH (`root@192.168.0.10` via its recovery AP `dashcam-<serial>`, or your Wi-Fi client IP).
-- Check `scripts/install.sh` options:
+### 1. Install (UniFi Protect AI Port Profile — Primary)
+- Ensure a Hivemapper Bee is reachable over SSH (`root@192.168.0.10` via its recovery AP `dashcam-<serial>`, or your Wi-Fi client IP).
+- Deploy the default **`protect` profile** (`4k_pure @ 24 fps`, on-device VPU AI, AI Port `0xa5f5`, stops unused stock GPS/Redis telemetry daemons to save ~53.5% CPU & ~5–8 °C heat):
 
 ```bash
 chmod +x scripts/install.sh scripts/uninstall.sh
-./scripts/install.sh --host 192.168.0.10 --region au-qld --timezone Australia/Brisbane --unit km/h
+./scripts/install.sh --host 192.168.0.10 --profile protect --timezone Australia/Brisbane --unit km/h
 ```
 
-`install.sh` automatically:
+`install.sh --profile protect` automatically:
 1. Downloads and SHA-256 verifies `mediamtx v1.22.1` (ARM64).
 2. Backs up `/etc/wpa_supplicant.conf` to `/data/bee-onvif/backup/`.
-3. Disables stock cloud/OTA daemons (`map-ai`, `video-processor`, `beekeeper-plugin`, `odc-api`, `mender-client`, `hivemapper-folder-purger`, `mitmproxy`, `configurator`) while keeping `depthai_gate`, `hivemapper-data-logger` (GNSS), and `hostapd` (recovery AP) intact.
-4. Installs and starts `bee-mediamtx.service` and `bee-onvif.service`.
+3. Disables stock cloud/OTA daemons (`map-ai`, `video-processor`, `beekeeper-plugin`, `odc-api`, `mender-client`, `hivemapper-folder-purger`, `mitmproxy`, `configurator`) plus unused telemetry units (`hivemapper-data-logger`, `redis-handler`, `redis`, `collectd`, `rm_vpu_daemon`, `cpu-mem-logger`, `ping`, `vnstat`) while keeping `depthai_gate` and `hostapd` (recovery AP) intact.
+4. Installs and starts `bee-mediamtx.service` and `bee-onvif.service`, setting `mode: 4k_pure`, `video_quality: high`, `aiport_enabled: true`, `ai_enabled: true`.
 5. Generates unique random `onvif_pass` and `api_token` values on `/data/bee-onvif/config.json` (`0600`) and prints your Home Assistant `secrets.yaml` snippet.
 
-### 2. Adopt in UniFi Protect (or NVR)
-In **UniFi Protect → Settings → System → Discover / Add Third-Party Camera**:
-- **IP Address:** `<your-bee-ip>` (uses port `80` automatically, or append `:8080`)
-- **Username / Password:** Printed by `install.sh` (default username `protect`)
-- **Recommended camera settings:**
-  - Disable Protect's built-in name/timestamp overlay (the Bee already renders the custom OSD).
-  - Disable offline/disconnect alerts for the camera if powered from ignition-switched USB.
+### 2. Adopt in UniFi Protect
+1. In **UniFi Protect → Settings → System → Discover / Add Third-Party Camera**, adopt the camera at `<your-bee-ip>` (port `80` or `:8080`) using the generated `onvif_user` / `onvif_pass`.
+2. Protect will then discover **`Bee-AI-Port` (`UP AI PORT X`)** via UDP `:10001` — click **Adopt** (factory default fallback handled automatically) and **pair** it to your adopted Bee camera.
+3. Once paired, Protect switches live view and recording to zero-transcode `extendedFlv` over `:7550` with native **Smart Detections** (`person`, `vehicle`, `face`, `licensePlate`), detection zones, and cropped event thumbnails.
+4. **Recommended camera settings:** Disable Protect's overlay timestamp if desired, and mute offline/disconnect alerts if powered from ignition-switched USB.
+
+---
+
+## Generic ONVIF NVR + Burned-In OSD (Community / Fork Guide)
+
+Not running UniFi Protect? This repo retains full support for **Frigate**, **Blue Iris**, **Synology Surveillance Station**, or generic ONVIF Profile S NVRs with burned-in telemetry OSD and autonomous SPI IMU G-Force PullPoint motion events — ready to deploy or fork as a standalone ONVIF camera:
+
+```bash
+./scripts/install.sh --host 192.168.0.10 --profile onvif --region au-qld --timezone Australia/Brisbane --unit km/h
+```
+
+Using `--profile onvif`:
+- Keeps `hivemapper-data-logger`, `redis-handler`, and `redis` running so `bee_osd.py` and `event_engine.py` receive live u-blox GNSS coordinates, speed, and 12 Hz SPI IMU data.
+- Compiles the offline Geofabrik OSM road/speed-limit grid (`/data/bee-onvif/roads.db`) for street name, suburb, and posted speed limit lookup (`<20 ms`).
+- Starts in `1080p_osd` (`balanced`, `aiport_enabled: false`) and serves ONVIF Profile S (`:80` / `:8080`) + PullPoint `MotionAlarm` events + MediaMTX RTSP TCP (`rtsp://<bee-ip>:8554/main` and `/sub`).
+- **Switching Profiles Later:** You can flip modes at any time via `POST /config` (`mode`, `aiport_enabled`, `osd_enabled`) or by re-running `install.sh --profile protect|onvif`. To customize ONVIF profiles, SOAP envelopes, or HUD layout in a fork, see `bee/onvif_server.py`, `bee/bee_osd.py`, and `bee/event_engine.py`.
 
 ### 3. Home Assistant Setup
 1. Copy `homeassistant/bee_dashcam_poll.py` to `/config/bee_dashcam_poll.py`.
@@ -113,7 +148,9 @@ To run two Bees in the same Home Assistant instance, duplicate `bee_dashcam.yaml
 ## Hardware & OS Gotchas
 
 - **Linux 5.10 Wi-Fi WPA3 Bug (`ret=-14`):** The Bee's Linux 5.10 Wi-Fi driver frequently fails associating to `WPA2/WPA3 Transition` SSIDs (`nl80211: MLME command failed (assoc): ret=-14`). Configure your vehicle AP as **WPA2-Personal** (or keep a WPA2 SSID as backup). The built-in HA Wi-Fi updater automatically pins `key_mgmt=WPA-PSK` and `ieee80211w=0` and rolls back within 45s if association fails.
-- **IMX412 FSYNC Dependency:** `ColorCamera` (`CAM_A`) on the OAK-SOM-Pro-S3 will stream `0 fps` unless stereo `MonoCamera` nodes (`CAM_B` and `CAM_C`) are initialized at the same FPS and `stride-align=64` / `scanline-align=64` are set.
+- **IMX412 + Stereo OV9282 FSYNC Roles & Resolution:** The Bee has one **4K RGB Sony IMX412** (`CAM_A`, used for video and AI/LPR — ~3× more pixel density than the monos) and two **1280×800 OV9282 monochrome global-shutter** sensors (`CAM_B`/`CAM_C`). `ColorCamera` (`CAM_A`) streams `0 fps` unless both `MonoCamera` nodes are initialized with matching FPS and `stride-align=64` / `scanline-align=64`. Note that configuring `MonoCamera` to `THE_400_P` halves the FSYNC trigger rate (`setFps(30)` -> `15.0 fps` actual), whereas `THE_800_P` clocks sensors at the full requested `fps` (`20.0 fps` in `4k_pure`).
+- **Thermal Guard (`90 °C` / `78 °C` Recovery):** Keem Bay kernel zones (`mss`/`css`/`nce`/`soc`) begin passive DVFS at `80 °C` and critical shutdown at `100 °C`. When SoC temperature stays `>= 90 °C` for 30s, `_pure` modes step down to zero-OSD `1080p_pure @ 15 fps` (never injecting OSD into Protect feeds), while `_osd` modes step down to `720p_osd @ 10 fps`, automatically recovering at `<= 78 °C` for 60s.
+- **DepthAI `XLinkOut.setFpsLimit` Caveat:** Do not attach `setFpsLimit()` to an `XLinkOut` fed by an H.264 `VideoEncoder` — dropping post-encode packets breaks P-frame references and collapses effective sub-stream FPS (~2.5–3.5 fps). Only apply `setFpsLimit()` to uncompressed frame streams (such as the `0.5 Hz` NV12 `snap` output).
 - **Read-Only Root Filesystem:** `/` uses Mender A/B `ro` mounts. Store persistent binaries, databases, and runtime config under `/data/bee-onvif/`; `/etc` uses a persistent overlay.
 - **Recovery AP:** Stock `hostapd` (`dashcam-<serial>` on `192.168.0.10`) remains active so you always have local SSH recovery if vehicle Wi-Fi is unavailable.
 - **Reverting to Stock:** Run `./scripts/uninstall.sh --host <ip>` to re-enable stock Hivemapper services.

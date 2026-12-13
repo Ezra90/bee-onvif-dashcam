@@ -66,10 +66,13 @@ if "werkzeug" in sys.modules and "werkzeug.serving" in sys.modules:
     setattr(sys.modules["werkzeug"], "serving", sys.modules["werkzeug.serving"])
 
 import ai_engine  # noqa: E402
+import aiport_flv  # noqa: E402
+import aiport_server  # noqa: E402
 import bee_main  # noqa: E402
 import bee_osd  # noqa: E402
 import config_store  # noqa: E402
 import event_engine  # noqa: E402
+import lpr_ocr  # noqa: E402
 import onvif_server  # noqa: E402
 import update_maps  # noqa: E402
 import wifi_manager  # noqa: E402
@@ -137,7 +140,7 @@ class TestConfigStore(unittest.TestCase):
             self.assertEqual((cfg["fps"], cfg["bitrate_kbps"]), (20, 6000))
 
             hi = cs.update({"mode": "4k_pure", "video_quality": "high"})
-            self.assertEqual((hi["fps"], hi["bitrate_kbps"]), (30, 16000))
+            self.assertEqual((hi["fps"], hi["bitrate_kbps"]), (24, 18000))
 
             cell = cs.update({"mode": "1440p_osd", "video_quality": "cellular"})
             self.assertEqual((cell["fps"], cell["bitrate_kbps"]), (15, 4000))
@@ -176,7 +179,7 @@ class TestConfigStore(unittest.TestCase):
             self.assertTrue(cfg["ai_enabled"])
             self.assertEqual(cfg["sub_bitrate_kbps"], 800)
             self.assertAlmostEqual(cfg["ai_confidence"], 0.35)
-            self.assertEqual(cfg["lpr_shutter_limit_us"], 8000)
+            self.assertEqual(cfg["lpr_shutter_limit_us"], 4000)
 
             upd = cs.update({
                 "ai_enabled": "false",
@@ -316,6 +319,11 @@ class TestHaPoller(unittest.TestCase):
                     "auto_day_night": True,
                     "exposure_comp": -1,
                     "thermal_guard_enabled": False,
+                    "aiport_enabled": True,
+                    "ai_enabled": True,
+                    "ai_confidence": 0.40,
+                    "lpr_ocr_enabled": True,
+                    "lpr_shutter_limit_us": 4000,
                     "onvif_events_enabled": True,
                     "imu_trigger_enabled": True,
                     "imu_threshold_g": 0.75,
@@ -340,6 +348,8 @@ class TestHaPoller(unittest.TestCase):
                 "wifi": {"ssid": "VanAP", "backup_ssid": "HomeAP", "ip": "192.0.2.10", "signal_dbm": -42, "reconnect_attempts": 2, "update_status": "idle", "update_message": "", "scan_results": [{"label": "VanAP  |  -42 dBm · 2.4G · WPA2"}], "scanned_at": 1796745001},
                 "events": {"motion_active": True, "seq": 3, "imu_available": True, "current_g": 0.12, "peak_g": 0.88, "event_count": 4, "last_event_reason": "imu_0.88g", "last_event_at": 1796745002, "onvif_subscribers": 1},
                 "onvif": {"user": "protect", "pass": "TestOnvifPass99", "ip": "192.0.2.10", "port": 8080, "port_80_enabled": True, "address": "192.0.2.10:8080", "rtsp_main": "rtsp://192.0.2.10:8554/main", "rtsp_sub": "rtsp://192.0.2.10:8554/sub"},
+                "ai": {"model_loaded": True, "ai_fps": 9.4, "total_detections": 12, "active_count": 1, "lpr": {"loaded": True, "reads": 4, "error": "", "recent_plates": [{"plate": "TEST123", "confidence": 0.92, "track_id": 2, "timestamp": 1796745005}]}},
+                "aiport": {"adopted": True, "connected": True, "authenticated": True, "controller_host": "192.0.2.1:7442", "mac": "847848730001", "events_emitted": 15, "last_error": "", "paired_cameras": [{"device_id": "CAM1", "relay": {"active_sinks": ["video1", "video3"]}}]},
                 "map_update": {"status": "idle", "scope": "", "message": "", "latest_available": "", "update_available": False},
             }
 
@@ -429,6 +439,21 @@ class TestHaPoller(unittest.TestCase):
                 self.assertEqual(flat["onvif_address"], "192.0.2.10:8080")
                 self.assertEqual(flat["rtsp_main_url"], "rtsp://192.0.2.10:8554/main")
                 self.assertEqual(flat["rtsp_sub_url"], "rtsp://192.0.2.10:8554/sub")
+                self.assertTrue(flat["cfg_aiport_enabled"])
+                self.assertTrue(flat["cfg_ai_enabled"])
+                self.assertAlmostEqual(flat["cfg_ai_confidence"], 0.40)
+                self.assertTrue(flat["cfg_lpr_ocr_enabled"])
+                self.assertEqual(flat["cfg_lpr_shutter_limit_us"], 4000)
+                self.assertTrue(flat["ai_loaded"])
+                self.assertAlmostEqual(flat["ai_fps"], 9.4)
+                self.assertTrue(flat["lpr_loaded"])
+                self.assertEqual(flat["lpr_reads"], 4)
+                self.assertEqual(flat["lpr_last_plate"], "TEST123")
+                self.assertAlmostEqual(flat["lpr_last_plate_conf"], 0.92)
+                self.assertTrue(flat["aiport_adopted"])
+                self.assertTrue(flat["aiport_connected"])
+                self.assertEqual(flat["aiport_events_emitted"], 15)
+                self.assertEqual(flat["aiport_active_sinks"], ["video1", "video3"])
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -650,6 +675,528 @@ class TestAiEngine(unittest.TestCase):
             tracks3 = eng.ingest([], now_ts=12.5)
             self.assertEqual(tracks3, [])
             self.assertGreater(eng.get_status(now_ts=12.6)["ai_fps"], 0.0)
+
+
+class TestAiPortProtocol(unittest.TestCase):
+    """Verify AI Port Ubiquiti MAC derivation, UDP discovery, certs, WS framing, and HTTPS adoption."""
+
+    def test_mac_derivation_discovery_tlv_and_ws_framing(self) -> None:
+        m1 = aiport_server.derive_aiport_mac("02:11:22:33:44:55")
+        m2 = aiport_server.derive_aiport_mac("02:11:22:33:44:55")
+        self.assertEqual(m1, m2)
+        self.assertEqual(len(m1), 12)
+        self.assertNotEqual(m1, "021122334455")
+        self.assertTrue(aiport_server.is_ubiquiti_mac(m1))
+        self.assertFalse(aiport_server.is_ubiquiti_mac("021122334455"))
+
+        # Discovery query cmd=0 & cmd=4 + TLV response checks
+        self.assertEqual(aiport_server.parse_discovery_query(b"\x01\x00\x00\x00", m1), 0)
+        self.assertEqual(
+            aiport_server.parse_discovery_query(b"\x01\x04\x00\x06" + bytes.fromhex(m1), m1),
+            4,
+        )
+        self.assertIsNone(
+            aiport_server.parse_discovery_query(b"\x01\x04\x00\x06\x00\x00\x00\x00\x00\x01", m1)
+        )
+        self.assertIsNone(aiport_server.parse_discovery_query(b"\x02\x00\x00\x00", m1))
+
+        pkt = aiport_server.build_discovery_response(
+            mac=m1,
+            ip="192.0.2.50",
+            hostname="Bee-AI-Port",
+            adopted=False,
+            uptime=42,
+            command=0,
+        )
+        import ipaddress
+        import struct
+
+        ver, cmd, plen = struct.unpack_from(">BBH", pkt, 0)
+        self.assertEqual((ver, cmd), (1, 0))
+        self.assertEqual(len(pkt), 4 + plen)
+
+        tlvs = {}
+        off = 4
+        while off < len(pkt):
+            tag, vlen = struct.unpack_from(">BH", pkt, off)
+            off += 3
+            tlvs[tag] = pkt[off:off + vlen]
+            off += vlen
+        expected_ipinfo = bytes.fromhex(m1) + ipaddress.IPv4Address("192.0.2.50").packed
+        self.assertEqual(tlvs[0x02], expected_ipinfo)
+        self.assertEqual(tlvs[0x2F], expected_ipinfo)
+        self.assertEqual(tlvs[0x01], bytes.fromhex(m1))
+        self.assertEqual(struct.unpack(">I", tlvs[0x0A])[0], 42)
+        self.assertEqual(tlvs[0x0B], b"Bee-AI-Port")
+        self.assertEqual(tlvs[0x0C], b"UP AI PORT X")
+        self.assertEqual(struct.unpack(">I", tlvs[0x17])[0], 1)
+        self.assertEqual(tlvs[0x03], b"5.0.0")
+        self.assertEqual(struct.unpack("<H", tlvs[0x10])[0], 0xA5F5)
+
+        # Smart detect payload scaling & descriptor schema
+        payload = aiport_server.build_smart_detect_payload(
+            device_id="600000000001",
+            edge_type="enter",
+            tracks=[{
+                "track_id": 7,
+                "protect_class": "vehicle",
+                "raw_label": "car",
+                "confidence": 0.88,
+                "bbox": [0.1, 0.2, 0.5, 0.8],
+                "first_seen": 100.0,
+            }],
+            wall_ms=101500,
+            stream_ms=5000,
+        )
+        self.assertEqual(payload["edgeType"], "enter")
+        self.assertEqual(len(payload["descriptors"]), 1)
+        d0 = payload["descriptors"][0]
+        self.assertEqual(d0["coord"], [100, 200, 400, 600])
+        self.assertEqual(d0["objectType"], "vehicle")
+        self.assertEqual(d0["attributes"]["vehicleType"], {"confidence": 88, "val": "car"})
+        self.assertEqual(payload["zonesStatus"]["1"], {"level": 88, "status": "enter"})
+
+        # RFC-6455 masked/unmasked short + 16-bit extended round-trip
+        for msg in (b'{"hello":1}', b"A" * 300):
+            wire = aiport_server.encode_ws_frame(0x1, msg, mask=True)
+            parsed = aiport_server.decode_ws_frame(wire + b"TAIL")
+            self.assertIsNotNone(parsed)
+            assert parsed is not None
+            fin, op, body, rest = parsed
+            self.assertTrue(fin)
+            self.assertEqual(op, 0x1)
+            self.assertEqual(body, msg)
+            self.assertEqual(rest, b"TAIL")
+
+    def test_state_store_certs_config_and_https_adoption(self) -> None:
+        import http.cookiejar
+        import ssl
+        import urllib.error
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = os.path.join(td, "config.json")
+            state_path = os.path.join(td, "aiport_state.json")
+            cert_path = os.path.join(td, "aiport_cert.pem")
+            key_path = os.path.join(td, "aiport_key.pem")
+
+            cs = config_store.ConfigStore(path=cfg_path)
+            cfg = cs.get()
+            self.assertTrue(cfg["aiport_enabled"])
+            self.assertEqual(cfg["aiport_hostname"], "Bee-AI-Port")
+            self.assertEqual(cfg["aiport_https_port"], 443)
+            self.assertEqual(cfg["aiport_controller_host"], "")
+
+            h1 = cs.get_config_hash()
+            cs.update({"aiport_https_port": 8443, "aiport_controller_host": "invalid host/path"})
+            self.assertEqual(h1, cs.get_config_hash())
+            self.assertEqual(cs.get()["aiport_controller_host"], "")
+
+            # Atomic state store & credential verification
+            store = aiport_server.AiPortStateStore(path=state_path)
+            mac = store.state["mac"]
+            self.assertTrue(aiport_server.is_ubiquiti_mac(mac))
+            for u in ("ubnt", "ui"):
+                for p in ("ubnt", "ui"):
+                    self.assertTrue(aiport_server.verify_credential(u, p, None, False))
+                    self.assertFalse(aiport_server.verify_credential(u, p, None, True))
+            self.assertFalse(aiport_server.verify_credential("ubnt", "wrong", None, False))
+            rotated = aiport_server._hash_password_pbkdf2("protect", "Str0ngPass!")
+            self.assertTrue(aiport_server.verify_credential("protect", "Str0ngPass!", rotated, True))
+            self.assertFalse(aiport_server.verify_credential("ubnt", "ubnt", rotated, True))
+            self.assertFalse(aiport_server.verify_credential("ui", "ui", rotated, True))
+
+            # Device cert generation & reuse
+            c1, k1 = aiport_server.ensure_device_certificate(cert_path, key_path, mac, "127.0.0.1")
+            mtime1 = os.path.getmtime(c1)
+            c2, k2 = aiport_server.ensure_device_certificate(cert_path, key_path, mac, "127.0.0.1")
+            self.assertEqual((c1, k1), (c2, k2))
+            self.assertEqual(mtime1, os.path.getmtime(c2))
+            subj = subprocess.run(
+                ["/usr/bin/openssl", "x509", "-noout", "-subject", "-in", c1],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertIn(mac, subj)
+
+            # Ephemeral HTTPS adoption flow test (status -> login -> manage)
+            cs.update({"aiport_enabled": False, "aiport_controller_host": "127.0.0.1"})
+            srv = aiport_server.AiPortServer(
+                cs,
+                state_path=state_path,
+                cert_path=cert_path,
+                key_path=key_path,
+                discovery_port=0,
+            )
+            srv._start_https(0)
+            try:
+                port = srv._bound_https_port
+                self.assertGreater(port, 0)
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+                jar = http.cookiejar.CookieJar()
+                opener = urllib.request.build_opener(
+                    urllib.request.HTTPSHandler(context=ctx),
+                    urllib.request.HTTPCookieProcessor(jar),
+                )
+
+                with opener.open(f"https://127.0.0.1:{port}/api/1.2/status", timeout=3) as resp:
+                    st_json = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(st_json["sysid"], "0xa5f5")
+                self.assertFalse(st_json["adopted"])
+
+                login_req = urllib.request.Request(
+                    f"https://127.0.0.1:{port}/api/1.2/login",
+                    data=json.dumps({"username": "ui", "password": "ui"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(login_req, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+
+                manage_req = urllib.request.Request(
+                    f"https://127.0.0.1:{port}/api/1.2/manage",
+                    data=json.dumps({
+                        "mgmt": {"token": "adopt-tok-123", "hosts": ["198.51.100.5:7442", "127.0.0.1:7442"]},
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(manage_req, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+
+                self.assertTrue(srv._wake_evt.is_set())
+                snap = srv.state_store.snapshot()
+                self.assertEqual(snap["management"]["token"], "adopt-tok-123")
+                self.assertEqual(snap["management"]["hosts"], ["127.0.0.1:7442", "198.51.100.5:7442"])
+            finally:
+                srv.stop()
+
+
+class TestAiPortFlvAndSnapshots(unittest.TestCase):
+    """Verify extendedFlv wire helpers, AVC NAL canonicalization, and Protect snapshots."""
+
+    def test_flv_wire_helpers_and_avc_normalization(self) -> None:
+        import struct
+
+        self.assertEqual(
+            aiport_flv.parse_flv_destination("tcp://192.0.2.1:7550?encrypted=false"),
+            ("192.0.2.1", 7550, False),
+        )
+        self.assertEqual(
+            aiport_flv.parse_flv_destination("tcp://192.0.2.1:7551?encrypted=true"),
+            ("192.0.2.1", 7551, True),
+        )
+        self.assertEqual(
+            aiport_flv.parse_flv_destination("tls://192.0.2.1:7551"),
+            ("192.0.2.1", 7551, True),
+        )
+        with self.assertRaises(ValueError):
+            aiport_flv.parse_flv_destination("file:///dev/null")
+
+        # 16-byte extended trailer & video 90kHz vs script 1kHz clockrates
+        trailer = aiport_flv.build_extended_trailer(180000, clockrate=90000, cts=0)
+        self.assertEqual(len(trailer), 16)
+        self.assertEqual(struct.unpack(">IIq", trailer), (90000, 0, 180000))
+
+        vtag = aiport_flv.build_flv_tag(aiport_flv.FLV_VIDEO, b"\x17\x01\x00\x00\x00ABCD", 2000)
+        self.assertEqual(len(vtag), 11 + 9 + 4 + 16)
+        self.assertEqual(struct.unpack(">IIq", vtag[-16:]), (90000, 0, 180000))
+
+        stag = aiport_flv.build_clock_sync_tag(2000, 1797196706000)
+        self.assertEqual(stag[0], aiport_flv.FLV_SCRIPT)
+        self.assertIn(b"onClockSync", stag)
+        self.assertIn(b"wallClock", stag)
+        self.assertEqual(struct.unpack(">IIq", stag[-16:]), (1000, 0, 2000))
+
+        # onMetaData streamName replacement & synthesis
+        raw_meta = aiport_flv._amf0_string("onMetaData") + aiport_flv.encode_amf0_object({
+            "streamName": "__BEE_STREAM__",
+            "width": 3840,
+        })
+        rewritten = aiport_flv.rewrite_metadata_stream_name(raw_meta, "CAM123_0")
+        self.assertIn(b"CAM123_0", rewritten)
+        self.assertNotIn(b"__BEE_STREAM__", rewritten)
+        synthesized = aiport_flv.rewrite_metadata_stream_name(b"\x03\x00\x00\x09", "CAM123_1")
+        self.assertIn(b"onMetaData", synthesized)
+        self.assertIn(b"CAM123_1", synthesized)
+
+        # Multi-SPS/PPS AVC sequence canonicalization
+        sps1, sps2 = b"\x67\x64\x00\x28", b"\x67\x4d\x00\x1f"
+        pps1, pps2 = b"\x68\xeb\xe3\xcb", b"\x68\xce\x3c\x80"
+        multi_avc = (
+            b"\x17\x00\x00\x00\x00"
+            + b"\x01\x64\x00\x28\xff"
+            + b"\xe2"
+            + struct.pack(">H", len(sps1)) + sps1
+            + struct.pack(">H", len(sps2)) + sps2
+            + b"\x02"
+            + struct.pack(">H", len(pps1)) + pps1
+            + struct.pack(">H", len(pps2)) + pps2
+            + b"\xfc\xf8\xf8\x00"
+        )
+        norm = aiport_flv.normalize_avc_sequence_header(multi_avc)
+        expected = (
+            b"\x17\x00\x00\x00\x00\x01\x64\x00\x28\xff"
+            + b"\xe1" + struct.pack(">H", len(sps1)) + sps1
+            + b"\x01" + struct.pack(">H", len(pps1)) + pps1
+        )
+        self.assertEqual(norm, expected)
+
+        # SEI (6) and AUD (9) stripping while preserving IDR (5) / SPS (7)
+        aud = struct.pack(">I", 2) + b"\x09\xf0"
+        sei = struct.pack(">I", 3) + b"\x06\x05\x01"
+        idr = struct.pack(">I", 4) + b"\x65\x88\x84\x21"
+        sps_nal = struct.pack(">I", 3) + b"\x67\x64\x00"
+        mixed = b"\x17\x01\x00\x00\x00" + aud + sei + sps_nal + idr
+        self.assertEqual(aiport_flv.strip_avc_aux_nalus(mixed), b"\x17\x01\x00\x00\x00" + sps_nal + idr)
+        aux_only = b"\x27\x01\x00\x00\x00" + aud + sei
+        self.assertIsNone(aiport_flv.strip_avc_aux_nalus(aux_only))
+
+    def test_multipart_and_https_snapshot_endpoint(self) -> None:
+        import ssl
+        import urllib.request
+
+        sample_jpeg = b"\xff\xd8\xff\xe0MOCKJPEGDATA\xff\xd9"
+        body, ctype = aiport_server.build_multipart_jpeg(sample_jpeg, filename='snap"1.jpg')
+        self.assertTrue(ctype.startswith("multipart/form-data; boundary="))
+        self.assertIn(b'Content-Disposition: form-data; name="payload"; filename="snap1.jpg"', body)
+        self.assertIn(b"Content-Type: image/jpeg\r\n\r\n" + sample_jpeg, body)
+
+        with tempfile.TemporaryDirectory() as td:
+            snap_path = os.path.join(td, "snap.jpg")
+            with open(snap_path, "wb") as f:
+                f.write(sample_jpeg)
+            cs = config_store.ConfigStore(path=os.path.join(td, "config.json"))
+            cs.update({"aiport_enabled": False})
+            state_path = os.path.join(td, "aiport_state.json")
+            cert_path = os.path.join(td, "aiport_cert.pem")
+            key_path = os.path.join(td, "aiport_key.pem")
+            store = aiport_server.AiPortStateStore(path=state_path)
+            aiport_server.ensure_device_certificate(cert_path, key_path, store.state["mac"], "127.0.0.1")
+
+            srv = aiport_server.AiPortServer(
+                cs,
+                state_path=state_path,
+                cert_path=cert_path,
+                key_path=key_path,
+                discovery_port=0,
+                snapshot_path=snap_path,
+            )
+            srv._start_https(0)
+            try:
+                port = srv._bound_https_port
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+
+                for method in ("GET", "POST"):
+                    req = urllib.request.Request(
+                        f"https://127.0.0.1:{port}/api/1.2/snapshot",
+                        data=(b"" if method == "POST" else None),
+                        method=method,
+                    )
+                    with urllib.request.urlopen(req, context=ctx, timeout=3) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.headers.get("Content-Type"), "image/jpeg")
+                        self.assertEqual(resp.read(), sample_jpeg)
+            finally:
+                srv.stop()
+
+    def test_protect_zones_exclude_ring_buffer_and_snapshots(self) -> None:
+        raw_zones = {
+            "2": {"coord": [0, 0, 500, 0, 500, 600, 0, 600], "objectTypes": ["vehicle"]},
+            "5": {"coord": [450, 0, 1000, 0, 1000, 600, 450, 600], "objectTypes": ["person", "vehicle"]},
+        }
+        raw_exclude = {
+            "1": {"coord": [0, 700, 1000, 700, 1000, 1000, 0, 1000]},
+        }
+        zones = aiport_server.parse_protect_zones(raw_zones)
+        excludes = aiport_server.parse_protect_zones(raw_exclude)
+        self.assertEqual(len(zones), 2)
+        self.assertEqual(len(excludes), 1)
+        self.assertTrue(aiport_server.point_in_polygon(250.0, 300.0, zones[0]["polygon"]))
+        self.assertFalse(aiport_server.point_in_polygon(800.0, 300.0, zones[0]["polygon"]))
+
+        tracks = [
+            # Excluded by bonnet/dash polygon (center y = 0.85 -> 850)
+            {"track_id": 1, "protect_class": "vehicle", "confidence": 0.9, "bbox": [0.2, 0.75, 0.4, 0.95]},
+            # Overlaps both zone 2 & 5 as a vehicle -> matches [2, 5]
+            {"track_id": 2, "protect_class": "vehicle", "confidence": 0.85, "bbox": [0.45, 0.2, 0.49, 0.4]},
+            # In zone 2 polygon only, but type="person" rejected by zone 2 objectTypes=["vehicle"]
+            {"track_id": 3, "protect_class": "person", "confidence": 0.80, "bbox": [0.1, 0.2, 0.2, 0.4]},
+        ]
+        kept = aiport_server.filter_tracks_by_zones(tracks, zones, excludes)
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["track_id"], 2)
+        self.assertEqual(kept[0]["matched_zones"], [2, 5])
+
+        # Empty smart zones defaults to zone [1]
+        default_kept = aiport_server.filter_tracks_by_zones([tracks[2]], [], excludes)
+        self.assertEqual(default_kept[0]["matched_zones"], [1])
+
+        # Child smart-detect types inherit parent Protect zone eligibility:
+        # vehicle -> licensePlate, person -> face; empty coord acts as full-frame zone.
+        plate_track = {"track_id": 4, "protect_class": "licensePlate", "confidence": 0.9, "bbox": [0.1, 0.2, 0.2, 0.3]}
+        face_track = {"track_id": 5, "protect_class": "face", "confidence": 0.85, "bbox": [0.6, 0.2, 0.7, 0.4]}
+        child_kept = aiport_server.filter_tracks_by_zones([plate_track, face_track], zones, excludes)
+        self.assertEqual([(c["track_id"], c["matched_zones"]) for c in child_kept], [(4, [2]), (5, [5])])
+
+        full_zone = aiport_server.parse_protect_zones({"3": {"coord": [], "objectTypes": ["person"]}})
+        self.assertEqual(len(full_zone), 1)
+        self.assertEqual(
+            aiport_server.filter_tracks_by_zones([face_track], full_zone, excludes)[0]["matched_zones"],
+            [3],
+        )
+
+        # Ring buffer FIFO eviction
+        rb = aiport_server.SnapshotRingBuffer(max_items=2)
+        rb.put("a.jpg", b"1")
+        rb.put("b.jpg", b"2")
+        rb.put("c.jpg", b"3")
+        self.assertIsNone(rb.get("a.jpg"))
+        self.assertEqual(rb.get("b.jpg"), b"2")
+        self.assertEqual(rb.get("c.jpg"), b"3")
+
+        # Multi-zone EventSmartDetect + snapshots + trackerIDAttrMap
+        snaps = [{"trackerID": 2, "smartDetectSnapshot": "snap_2.jpg", "boundingBox": [450, 200, 40, 200]}]
+        attr_map = {"2": {"objectType": "vehicle", "confidence": 85, "zone": [2, 5], "trackerId": 2}}
+        leave = aiport_server.build_smart_detect_payload(
+            "600000000001",
+            "leave",
+            kept,
+            wall_ms=102000,
+            stream_ms=6000,
+            snapshots=snaps,
+            full_fov_name="full_2.jpg",
+            full_fov_size=(640, 360),
+            attr_map=attr_map,
+        )
+        self.assertEqual(leave["descriptors"][0]["zones"], [2, 5])
+        self.assertEqual(leave["zonesStatus"], {
+            "2": {"level": 85, "status": "leave"},
+            "5": {"level": 85, "status": "leave"},
+        })
+        self.assertEqual(leave["smartDetectSnapshots"], snaps)
+        self.assertEqual(leave["smartDetectSnapshotFullFoV"], "full_2.jpg")
+        self.assertEqual(leave["smartDetectSnapshotFullFoVWidth"], 640)
+        self.assertEqual(leave["smartDetectSnapshotFullFoVHeight"], 360)
+        self.assertEqual(leave["trackerIDAttrMap"], attr_map)
+
+
+class TestLprOcr(unittest.TestCase):
+    """Verify neural LPR decoding, multi-frame plate voting, and Protect metadata."""
+
+    @staticmethod
+    def _synthetic_plate_tensor(text: str, high_logit: float = 10.0) -> list:
+        alphabet = lpr_ocr.DEFAULT_ALPHABET
+        n_chars = len(alphabet)
+        rows = []
+        for slot in range(lpr_ocr.DEFAULT_MAX_SLOTS):
+            ch = text[slot] if slot < len(text) else lpr_ocr.DEFAULT_PAD_CHAR
+            idx = alphabet.index(ch)
+            row = [0.0] * n_chars
+            row[idx] = high_logit
+            rows.append(row)
+        return [rows]
+
+    def test_decode_plate_logits_and_probs(self) -> None:
+        logits = self._synthetic_plate_tensor("ABC123", high_logit=12.0)
+        plate, conf = lpr_ocr.decode_plate_logits(logits)
+        self.assertEqual(plate, "ABC123")
+        self.assertGreater(conf, 0.99)
+
+        # Pre-softmax probability rows also decode identically.
+        alphabet = lpr_ocr.DEFAULT_ALPHABET
+        prob_rows = []
+        for slot in range(lpr_ocr.DEFAULT_MAX_SLOTS):
+            ch = "789XYZ"[slot] if slot < 6 else "_"
+            row = [0.001] * len(alphabet)
+            row[alphabet.index(ch)] = 0.964
+            prob_rows.append(row)
+        plate2, conf2 = lpr_ocr.decode_plate_logits(prob_rows)
+        self.assertEqual(plate2, "789XYZ")
+        self.assertAlmostEqual(conf2, 0.964, places=3)
+
+        # Ambiguous / uniform logits are rejected safely.
+        flat_zero = [0.0] * (lpr_ocr.DEFAULT_MAX_SLOTS * len(alphabet))
+        self.assertEqual(lpr_ocr.decode_plate_logits(flat_zero), ("", 0.0))
+        self.assertEqual(lpr_ocr.normalize_plate_text("ab"), "")
+        self.assertEqual(lpr_ocr.normalize_plate_text("ab-12 c"), "AB12C")
+
+    def test_pad_crop_and_vote_tracker(self) -> None:
+        rx1, ry1, rx2, ry2 = lpr_ocr.pad_plate_crop_rect([0.02, 0.96, 0.08, 0.99])
+        self.assertGreaterEqual(rx1, 0.0)
+        self.assertLessEqual(ry2, 1.0)
+        self.assertGreater(rx2 - rx1, 0.06)
+
+        voter = lpr_ocr.PlateVoteTracker()
+        # Below single-read lock threshold (0.85), wait for agreeing second read.
+        self.assertEqual(voter.record_vote(10, "ABC123", 0.72, now_ts=1.0), ("", 0.0))
+        locked, conf = voter.record_vote(10, "ABC123", 0.74, now_ts=1.3)
+        self.assertEqual(locked, "ABC123")
+        self.assertAlmostEqual(conf, 0.73, places=3)
+        self.assertTrue(voter.needs_read(10, now_ts=1.4))
+
+        voter.record_vote(10, "ABC123", 0.75, now_ts=1.6)
+        voter.record_vote(10, "ABC123", 0.76, now_ts=1.9)
+        self.assertFalse(voter.needs_read(10, now_ts=2.0))
+
+        # High-confidence (>= 0.85) single read locks immediately.
+        locked2, conf2 = voter.record_vote(11, "XYZ789", 0.91, now_ts=2.1)
+        self.assertEqual(locked2, "XYZ789")
+        self.assertAlmostEqual(conf2, 0.91, places=3)
+        recent = voter.get_recent_plates()
+        self.assertEqual([r["plate"] for r in recent], ["XYZ789", "ABC123"])
+
+    def test_ai_engine_plate_inheritance_and_protect_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cs = config_store.ConfigStore(path=os.path.join(td, "config.json"))
+            cfg = cs.get()
+            self.assertTrue(cfg["lpr_ocr_enabled"])
+            self.assertEqual(cfg["lpr_model_path"], "/data/bee-onvif/lpr_ocr.onnx")
+            self.assertEqual(cs.update({"lpr_model_path": "../bad"})["lpr_model_path"], "/data/bee-onvif/lpr_ocr.onnx")
+
+            engine = ai_engine.AiEngine(cs)
+            engine.mark_pipeline_state(True, model_path="/data/zoo_v2/privacy.blob")
+            engine.mark_lpr_state(True, model_path="/data/bee-onvif/lpr_ocr.onnx")
+
+            # Vehicle (label idx 3 -> car) enclosing licensePlate (label idx 2 -> license-plate)
+            det_veh = types.SimpleNamespace(label=3, confidence=0.92, xmin=0.2, ymin=0.3, xmax=0.7, ymax=0.8)
+            det_lp = types.SimpleNamespace(label=2, confidence=0.88, xmin=0.4, ymin=0.6, xmax=0.5, ymax=0.7)
+            tracks = engine.ingest([det_veh, det_lp], now_ts=10.0, src_w=640, src_h=640, nn_size=640)
+            lp_tid = next(t["track_id"] for t in tracks if t["protect_class"] == "licensePlate")
+            veh_tid = next(t["track_id"] for t in tracks if t["protect_class"] == "vehicle")
+
+            locked, _ = engine.record_plate_read(lp_tid, "Q123AB", 0.91, now_ts=10.2)
+            self.assertEqual(locked, "Q123AB")
+
+            active = engine.get_active_tracks(now_ts=10.3)
+            by_id = {t["track_id"]: t for t in active}
+            self.assertEqual(by_id[lp_tid]["plate_text"], "Q123AB")
+            self.assertEqual(by_id[veh_tid]["plate_text"], "Q123AB")
+            st = engine.get_status(now_ts=10.3)
+            self.assertTrue(st["lpr"]["loaded"])
+            self.assertEqual(st["lpr"]["reads"], 1)
+            self.assertEqual(st["lpr"]["recent_plates"][0]["plate"], "Q123AB")
+
+            # Verify Protect leave payload + snapshot name + trackerIDAttrMap
+            srv = aiport_server.AiPortServer(
+                cs,
+                ai_engine=engine,
+                state_path=os.path.join(td, "state.json"),
+                cert_path=os.path.join(td, "c.pem"),
+                key_path=os.path.join(td, "k.pem"),
+            )
+            snaps, _, _, attr_map = srv._build_leave_snapshots(active, wall_ms=50000, stream_ms=2000, best_jpeg=b"J")
+            self.assertEqual(snaps[0]["smartDetectSnapshotName"], "Q123AB")
+            self.assertEqual(attr_map[str(veh_tid)]["licensePlate"], "Q123AB")
+            self.assertEqual(attr_map[str(veh_tid)]["matchedName"], "Q123AB")
+            payload = aiport_server.build_smart_detect_payload("600000000001", "moving", active, 50000, 2000)
+            self.assertEqual(payload["descriptors"][0]["licensePlate"], "Q123AB")
+            self.assertEqual(payload["descriptors"][0]["name"], "Q123AB")
 
 
 if __name__ == "__main__":

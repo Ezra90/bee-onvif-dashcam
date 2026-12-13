@@ -80,6 +80,7 @@ class ApiServer:
         event_engine: Optional[Any] = None,
         onvif_server: Optional[Any] = None,
         ai_engine: Optional[Any] = None,
+        aiport_server: Optional[Any] = None,
     ) -> None:
         self.config_store = config_store
         self.osd_engine = osd_engine
@@ -88,6 +89,7 @@ class ApiServer:
         self.event_engine = event_engine
         self.onvif_server = onvif_server
         self.ai_engine = ai_engine
+        self.aiport_server = aiport_server
         self._server = None
         self._thread: Optional[threading.Thread] = None
 
@@ -169,6 +171,11 @@ class ApiServer:
                 if parent.ai_engine is not None
                 else {"enabled": False, "model_loaded": False}
             )
+            aiport_status: Dict[str, Any] = (
+                parent.aiport_server.get_status()
+                if parent.aiport_server is not None
+                else {"enabled": False, "adopted": False, "connected": False}
+            )
             cur_ip = wifi.get("ip") or (parent.onvif_server._current_ip() if parent.onvif_server is not None else "")
             onvif_port = int(cfg.get("onvif_port", 8080))
             rtsp_port = int(cfg.get("rtsp_port", 8554))
@@ -200,6 +207,7 @@ class ApiServer:
                 "wifi": wifi,
                 "events": events,
                 "ai": ai_status,
+                "aiport": aiport_status,
                 "onvif": onvif_info,
                 "map_update": map_job,
             })
@@ -233,9 +241,22 @@ class ApiServer:
                 "ai_model_path",
             )
             needs_reload = any(prev.get(k) != updated.get(k) for k in reload_keys)
+            aiport_toggled = (
+                parent.aiport_server is not None
+                and prev.get("aiport_enabled") != updated.get("aiport_enabled")
+            )
+            if aiport_toggled:
+                if bool(updated.get("aiport_enabled", True)):
+                    parent.aiport_server.start()
+                else:
+                    parent.aiport_server.stop()
+
             if needs_reload:
                 parent.streamer.request_reload()
                 ack = parent._record_action(f"Config saved ({cfg_hash}) — reloading stream")
+            elif aiport_toggled:
+                state_label = "Protect AI Port" if updated.get("aiport_enabled") else "Generic ONVIF NVR"
+                ack = parent._record_action(f"Config saved ({cfg_hash}) — {state_label}")
             elif (
                 prev.get("exposure_profile") != updated.get("exposure_profile")
                 or prev.get("exposure_comp") != updated.get("exposure_comp")

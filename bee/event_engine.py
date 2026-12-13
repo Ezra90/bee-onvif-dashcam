@@ -343,6 +343,10 @@ class EventEngine:
         while not self._stop_evt.is_set():
             now_t = time.monotonic()
             self.check_expiry(now_t)
+            cfg = self.config_store.get()
+            if not (cfg.get("onvif_events_enabled", True) and cfg.get("imu_trigger_enabled", True)):
+                self._stop_evt.wait(0.5)
+                continue
 
             if _redis_mod is None:
                 self._stop_evt.wait(0.5)
@@ -368,4 +372,4 @@ class EventEngine:
                     with self._cond:
                         self._imu_available = False
 
-            self._stop_evt.wait(0.015)
+            self._stop_evt.wait(0.08)

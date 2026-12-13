@@ -33,7 +33,7 @@ ssh "${SSH_TARGET}" "
   systemctl disable --now bee-onvif.service bee-mediamtx.service 2>/dev/null || true
   rm -f /etc/systemd/system/bee-onvif.service /etc/systemd/system/bee-mediamtx.service
   systemctl daemon-reload
-  for svc in configurator hivemapper-folder-purger odc-api beekeeper-plugin video-processor map-ai; do
+  for svc in configurator hivemapper-folder-purger odc-api beekeeper-plugin video-processor map-ai hivemapper-data-logger redis-handler redis collectd rm_vpu_daemon cpu-mem-logger ping vnstat; do
     systemctl enable \"\${svc}.service\" 2>/dev/null || true
   done
   if [ \"${PURGE}\" = \"1\" ]; then

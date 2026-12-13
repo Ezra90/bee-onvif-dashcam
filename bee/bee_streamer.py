@@ -22,6 +22,7 @@ Design Decisions:
       a `maxsize=1` drop-oldest queue to minimize glass-to-glass latency.
 """
 
+from collections import deque
 import os
 import queue
 import subprocess
@@ -37,14 +38,16 @@ from ai_engine import load_model_metadata
 from bee_osd import OsdEngine, stamp_nv12
 from config_store import ConfigStore
 from event_engine import compute_solar_elevation_deg, solar_exposure_profile
+from lpr_ocr import LPR_INPUT_H, LPR_INPUT_W, OnnxPlateRecognizer, pad_plate_crop_rect
 
 SNAPSHOT_PATH = "/dev/shm/bee_latest_snapshot.jpg" if os.path.isdir("/dev/shm") else "/tmp/bee_latest_snapshot.jpg"
 
 MODE_DIMS = {
-    "1080p_osd": (1920, 1080),
-    "1440p_osd": (2560, 1440),
-    "720p_osd": (1280, 720),
     "4k_pure": (3840, 2160),
+    "1080p_pure": (1920, 1080),
+    "1440p_osd": (2560, 1440),
+    "1080p_osd": (1920, 1080),
+    "720p_osd": (1280, 720),
 }
 
 
@@ -228,7 +231,12 @@ class BeeStreamer:
             return None
 
     def _check_thermal_guard(self, now_t: float) -> bool:
-        """Evaluate SoC thermal thresholds every 5s; return True if session must reload."""
+        """Evaluate SoC thermal thresholds every 5s; return True if session must reload.
+
+        Keem Bay kernel thermal zones (`mss`/`css`/`nce`/`soc`) begin passive DVFS at
+        80 C and trigger hardware critical shutdown at 100 C. Throttling at 90 C (and
+        recovering at 78 C) keeps a 10 C margin below critical without premature trips.
+        """
         if now_t - self._last_thermal_check < 5.0:
             return False
         self._last_thermal_check = now_t
@@ -245,7 +253,7 @@ class BeeStreamer:
         if temp is None:
             return False
 
-        if temp >= 82.0:
+        if temp >= 90.0:
             self._cool_since = 0.0
             if self._hot_since == 0.0:
                 self._hot_since = now_t
@@ -254,7 +262,7 @@ class BeeStreamer:
                 return True
         else:
             self._hot_since = 0.0
-            if self._thermal_throttled and temp <= 72.0:
+            if self._thermal_throttled and temp <= 78.0:
                 if self._cool_since == 0.0:
                     self._cool_since = now_t
                 elif (now_t - self._cool_since) >= 60.0:
@@ -347,10 +355,16 @@ class BeeStreamer:
             fps = int(cfg.get("fps", 20))
             bitrate_kbps = int(cfg.get("bitrate_kbps", 6000))
             if self._thermal_throttled:
-                mode = "720p_osd"
-                fps = 10
-                bitrate_kbps = 2500
-            elif mode == "4k_pure":
+                if mode.endswith("_pure"):
+                    # Keep pure VPU modes free of host OSD round-trips so Protect stays clean and cools fast.
+                    mode = "1080p_pure"
+                    fps = 15
+                    bitrate_kbps = 4000
+                else:
+                    mode = "720p_osd"
+                    fps = 10
+                    bitrate_kbps = 2500
+            elif mode.endswith("_pure"):
                 fps = max(15, min(30, fps))
             w, h = MODE_DIMS.get(mode, (1920, 1080))
             sub_bitrate_kbps = int(cfg.get("sub_bitrate_kbps", 500))
@@ -406,7 +420,7 @@ class BeeStreamer:
         rtsp_port: int,
         orientation: str = "normal",
     ) -> None:
-        osd_mode = mode != "4k_pure"
+        osd_mode = mode.endswith("_osd")
         aligned_w = (w + 63) & ~63
         aligned_h = (h + 63) & ~63
         max_frame_bytes = aligned_w * aligned_h * 3 // 2
@@ -423,6 +437,12 @@ class BeeStreamer:
         cam.setVideoSize(w, h)
         cam.setFps(fps)
         cam.setIsp3aFps(5)
+        vpool_fn = getattr(cam, "setVideoNumFramesPool", None)
+        if callable(vpool_fn):
+            vpool_fn(6)
+        ppool_fn = getattr(cam, "setPreviewNumFramesPool", None)
+        if callable(ppool_fn):
+            ppool_fn(6)
         cam.setInterleaved(False)
         cam.setPreviewSize(640, 360)
         cam.setPreviewType(dai.ImgFrame.Type.NV12)
@@ -434,27 +454,32 @@ class BeeStreamer:
         xin_ctrl.setStreamName("ctrl")
         xin_ctrl.out.link(cam.inputControl)
 
-        # IMX412 on this hardware requires stereo mono FSYNC peers to clock ColorCamera frames.
+        # IMX412 on this hardware shares an FSYNC line with stereo OV9282 peers;
+        # matching stock THE_800_P clocks IMX412 at full requested fps (THE_400_P halves it).
         mono_l = pipeline.create(dai.node.MonoCamera)
         mono_l.setBoardSocket(dai.CameraBoardSocket.CAM_B)
-        mono_l.setResolution(dai.MonoCameraProperties.SensorResolution.THE_400_P)
+        mono_l.setResolution(dai.MonoCameraProperties.SensorResolution.THE_800_P)
         mono_l.setFps(fps)
 
         mono_r = pipeline.create(dai.node.MonoCamera)
         mono_r.setBoardSocket(dai.CameraBoardSocket.CAM_C)
-        mono_r.setResolution(dai.MonoCameraProperties.SensorResolution.THE_400_P)
+        mono_r.setResolution(dai.MonoCameraProperties.SensorResolution.THE_800_P)
         mono_r.setFps(fps)
 
+        enc_fps = fps
+
         enc_main = pipeline.create(dai.node.VideoEncoder)
-        enc_main.setDefaultProfilePreset(fps, dai.VideoEncoderProperties.Profile.H264_HIGH)
-        enc_main.setRateControlMode(dai.VideoEncoderProperties.RateControlMode.CBR)
+        enc_main.setDefaultProfilePreset(enc_fps, dai.VideoEncoderProperties.Profile.H264_HIGH)
+        enc_main.setRateControlMode(dai.VideoEncoderProperties.RateControlMode.VBR)
         enc_main.setBitrateKbps(bitrate_kbps)
-        enc_main.setKeyframeFrequency(fps * 2)
+        enc_main.setKeyframeFrequency(enc_fps * 2)
         enc_main.setNumBFrames(0)
         enc_main.setNumFramesPool(16)
+        enc_main.input.setQueueSize(10)
 
         xout_main = pipeline.create(dai.node.XLinkOut)
         xout_main.setStreamName("h264")
+        xout_main.input.setQueueSize(30)
         enc_main.bitstream.link(xout_main.input)
 
         if osd_mode:
@@ -471,15 +496,23 @@ class BeeStreamer:
             cam.video.link(enc_main.input)
             xout_snap = pipeline.create(dai.node.XLinkOut)
             xout_snap.setStreamName("snap")
+            try:
+                xout_snap.setFpsLimit(0.5)
+            except Exception:
+                pass
+            xout_snap.input.setQueueSize(1)
+            xout_snap.input.setBlocking(False)
             cam.preview.link(xout_snap.input)
 
-        sub_fps = min(15, fps)
+        sub_fps = enc_fps
         enc_sub = pipeline.create(dai.node.VideoEncoder)
         enc_sub.setDefaultProfilePreset(sub_fps, dai.VideoEncoderProperties.Profile.H264_MAIN)
         enc_sub.setRateControlMode(dai.VideoEncoderProperties.RateControlMode.CBR)
         enc_sub.setBitrateKbps(sub_bitrate_kbps)
-        enc_sub.setKeyframeFrequency(sub_fps)
+        enc_sub.setKeyframeFrequency(sub_fps * 2)
         enc_sub.setNumBFrames(0)
+        enc_sub.input.setQueueSize(1)
+        enc_sub.input.setBlocking(False)
         cam.preview.link(enc_sub.input)
 
         xout_sub = pipeline.create(dai.node.XLinkOut)
@@ -524,8 +557,40 @@ class BeeStreamer:
             reason = "" if not ai_enabled else f"model missing: {model_path}"
             self.ai_engine.mark_pipeline_state(False, model_path=model_path, error=reason)
 
-        main_pipe = _FfmpegRtspPipe(f"rtsp://127.0.0.1:{rtsp_port}/main", fps)
-        sub_pipe = _FfmpegRtspPipe(f"rtsp://127.0.0.1:{rtsp_port}/sub", fps)
+        lpr_active = False
+        lpr_rec: Optional[OnnxPlateRecognizer] = None
+        lpr_enabled = ai_active and (not osd_mode) and bool(cfg_now.get("lpr_ocr_enabled", True))
+        lpr_model_path = str(cfg_now.get("lpr_model_path", "/data/bee-onvif/lpr_ocr.onnx"))
+        if lpr_enabled and os.path.isfile(lpr_model_path):
+            lpr_rec = OnnxPlateRecognizer(lpr_model_path)
+            if lpr_rec.loaded:
+                xin_lpr_cfg = pipeline.create(dai.node.XLinkIn)
+                xin_lpr_cfg.setStreamName("lpr_cfg")
+
+                manip_lpr = pipeline.create(dai.node.ImageManip)
+                manip_lpr.setWaitForConfigInput(True)
+                manip_lpr.setMaxOutputFrameSize(LPR_INPUT_W * LPR_INPUT_H * 3 + 4096)
+                manip_lpr.setNumFramesPool(2)
+                manip_lpr.inputImage.setQueueSize(1)
+                manip_lpr.inputImage.setBlocking(False)
+                manip_lpr.inputConfig.setQueueSize(4)
+                manip_lpr.inputConfig.setBlocking(False)
+                cam.video.link(manip_lpr.inputImage)
+                xin_lpr_cfg.out.link(manip_lpr.inputConfig)
+
+                xout_lpr_crop = pipeline.create(dai.node.XLinkOut)
+                xout_lpr_crop.setStreamName("lpr_crop")
+                manip_lpr.out.link(xout_lpr_crop.input)
+                lpr_active = True
+                self.ai_engine.mark_lpr_state(True, model_path=lpr_model_path)
+            else:
+                self.ai_engine.mark_lpr_state(False, model_path=lpr_model_path, error=lpr_rec.error)
+        elif self.ai_engine is not None:
+            lpr_reason = "" if not lpr_enabled else f"LPR model missing: {lpr_model_path}"
+            self.ai_engine.mark_lpr_state(False, model_path=lpr_model_path, error=lpr_reason)
+
+        main_pipe = _FfmpegRtspPipe(f"rtsp://127.0.0.1:{rtsp_port}/main", enc_fps)
+        sub_pipe = _FfmpegRtspPipe(f"rtsp://127.0.0.1:{rtsp_port}/sub", sub_fps)
 
         session_stop = threading.Event()
         enc_q: "queue.Queue[Tuple[np.ndarray, int, int, Any]]" = queue.Queue(maxsize=1)
@@ -552,11 +617,35 @@ class BeeStreamer:
                     self._q_ctrl = device.getInputQueue(name="ctrl", maxSize=4, blocking=False)
                 self.apply_exposure()
 
-                q_h264 = device.getOutputQueue(name="h264", maxSize=16, blocking=False)
+                q_h264 = device.getOutputQueue(name="h264", maxSize=30, blocking=False)
                 q_sub = device.getOutputQueue(name="sub", maxSize=16, blocking=False)
                 q_ai = device.getOutputQueue(name="ai_det", maxSize=4, blocking=False) if ai_active else None
+                q_lpr_cfg = device.getInputQueue(name="lpr_cfg", maxSize=4, blocking=False) if lpr_active else None
+                q_lpr_crop = device.getOutputQueue(name="lpr_crop", maxSize=4, blocking=False) if lpr_active else None
 
                 threads = [t_snap_bg]
+                lpr_q: "queue.Queue[Tuple[int, bytes]]" = queue.Queue(maxsize=2)
+                pending_lpr: "deque[Tuple[int, float]]" = deque(maxlen=8)
+                last_lpr_send = 0.0
+                if lpr_active and lpr_rec is not None and self.ai_engine is not None:
+                    ai_ref = self.ai_engine
+
+                    def lpr_worker() -> None:
+                        while not session_stop.is_set() and not self._stop_evt.is_set() and not self._reload_evt.is_set():
+                            try:
+                                tid_job, crop_raw = lpr_q.get(timeout=0.5)
+                            except queue.Empty:
+                                continue
+                            try:
+                                plate, conf = lpr_rec.recognize_bgr_planar(crop_raw)
+                                if plate:
+                                    ai_ref.record_plate_read(tid_job, plate, conf)
+                            except Exception:
+                                pass
+
+                    t_lpr_bg = threading.Thread(target=lpr_worker, daemon=True)
+                    t_lpr_bg.start()
+                    threads.append(t_lpr_bg)
                 if osd_mode:
                     q_raw = device.getOutputQueue(name="raw", maxSize=2, blocking=False)
                     q_enc_in = device.getInputQueue(name="enc_in", maxSize=2, blocking=False)
@@ -671,11 +760,54 @@ class BeeStreamer:
                         win_sub_frames += 1
 
                     if q_ai is not None and self.ai_engine is not None:
+                        latest_tracks = None
                         while True:
                             apkt = q_ai.tryGet()
                             if apkt is None:
                                 break
-                            self.ai_engine.ingest(list(apkt.detections), src_w=640, src_h=360, nn_size=ai_nn_size)
+                            latest_tracks = self.ai_engine.ingest(
+                                list(apkt.detections), src_w=640, src_h=360, nn_size=ai_nn_size
+                            )
+                        now_lpr = time.monotonic()
+                        while pending_lpr and (now_lpr - pending_lpr[0][1]) > 1.5:
+                            pending_lpr.popleft()
+                        if (
+                            lpr_active
+                            and q_lpr_cfg is not None
+                            and latest_tracks
+                            and (now_lpr - last_lpr_send) >= 0.30
+                            and len(pending_lpr) < 2
+                        ):
+                            candidates = [
+                                t for t in latest_tracks
+                                if t.get("protect_class") == "licensePlate"
+                                and (float(t["bbox"][2]) - float(t["bbox"][0])) >= 0.015
+                                and self.ai_engine.needs_lpr_read(int(t["track_id"]), now_ts=now_lpr)
+                            ]
+                            if candidates:
+                                best = max(candidates, key=lambda x: float(x.get("confidence", 0.0)))
+                                best_tid = int(best["track_id"])
+                                cx1, cy1, cx2, cy2 = pad_plate_crop_rect(best["bbox"])
+                                lpr_cfg = dai.ImageManipConfig()
+                                lpr_cfg.setCropRect(cx1, cy1, cx2, cy2)
+                                lpr_cfg.setResize(LPR_INPUT_W, LPR_INPUT_H)
+                                lpr_cfg.setFrameType(dai.ImgFrame.Type.BGR888p)
+                                q_lpr_cfg.send(lpr_cfg)
+                                pending_lpr.append((best_tid, now_lpr))
+                                last_lpr_send = now_lpr
+
+                    if lpr_active and q_lpr_crop is not None:
+                        while True:
+                            cpkt = q_lpr_crop.tryGet()
+                            if cpkt is None:
+                                break
+                            if not pending_lpr:
+                                continue
+                            tid_done, _ = pending_lpr.popleft()
+                            try:
+                                lpr_q.put_nowait((tid_done, bytes(cpkt.getData())))
+                            except queue.Full:
+                                pass
 
                     now_t = time.monotonic()
                     self._check_auto_exposure(now_t)
@@ -702,7 +834,7 @@ class BeeStreamer:
                         raise RuntimeError("DepthAI H.264 stream stalled >15s")
 
                     if not got:
-                        time.sleep(0.002)
+                        time.sleep(0.005)
 
                 session_stop.set()
                 for t in threads:
@@ -711,5 +843,6 @@ class BeeStreamer:
             session_stop.set()
             if self.ai_engine is not None:
                 self.ai_engine.mark_pipeline_state(False)
+                self.ai_engine.mark_lpr_state(False)
             main_pipe.close()
             sub_pipe.close()

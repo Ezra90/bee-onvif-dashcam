@@ -71,10 +71,34 @@ command_line:
         - cfg_auto_day_night
         - cfg_exposure_comp
         - cfg_thermal_guard_enabled
+        - cfg_aiport_enabled
+        - cfg_ai_enabled
+        - cfg_ai_confidence
+        - cfg_lpr_ocr_enabled
+        - cfg_lpr_shutter_limit_us
         - cfg_onvif_events_enabled
         - cfg_imu_trigger_enabled
         - cfg_imu_threshold_g
         - cfg_event_hold_s
+        - ai_loaded
+        - ai_fps
+        - ai_total_detections
+        - ai_active_count
+        - lpr_loaded
+        - lpr_reads
+        - lpr_error
+        - lpr_recent_plates
+        - lpr_last_plate
+        - lpr_last_plate_conf
+        - aiport_adopted
+        - aiport_connected
+        - aiport_authenticated
+        - aiport_controller
+        - aiport_mac
+        - aiport_events_emitted
+        - aiport_paired_count
+        - aiport_active_sinks
+        - aiport_last_error
         - motion_active
         - imu_available
         - imu_current_g
@@ -194,9 +218,21 @@ input_boolean:
     initial: true
     icon: mdi:theme-light-dark
   bee_dashcam_thermal_guard:
-    name: Thermal Auto-Throttle (82 °C)
+    name: Thermal Auto-Throttle (90 °C)
     initial: true
     icon: mdi:thermometer-alert
+  bee_dashcam_aiport_enabled:
+    name: UniFi Protect AI Port
+    initial: true
+    icon: mdi:security-network
+  bee_dashcam_ai_enabled:
+    name: On-Device VPU AI
+    initial: true
+    icon: mdi:brain
+  bee_dashcam_lpr_ocr_enabled:
+    name: 4K License Plate OCR
+    initial: true
+    icon: mdi:card-text-outline
   bee_dashcam_onvif_events:
     name: ONVIF Motion Events
     initial: true
@@ -226,7 +262,7 @@ input_select:
       - 1440p_osd
       - 1080p_osd
       - 720p_osd
-    initial: 1080p_osd
+    initial: 4k_pure
     icon: mdi:video-high-definition
   # Frame rate + bitrate are auto-tuned on the Bee per stream mode; users only
   # pick a quality tier so they cannot select combinations the encoder or a
@@ -237,7 +273,7 @@ input_select:
       - high
       - balanced
       - cellular
-    initial: balanced
+    initial: high
     icon: mdi:quality-high
   bee_dashcam_orientation:
     name: Camera Orientation
@@ -348,6 +384,23 @@ input_number:
     unit_of_measurement: s
     mode: slider
     icon: mdi:timer-outline
+  bee_dashcam_ai_confidence:
+    name: AI Confidence
+    min: 0.15
+    max: 0.90
+    step: 0.05
+    initial: 0.35
+    mode: slider
+    icon: mdi:target
+  bee_dashcam_lpr_shutter_limit_us:
+    name: Daytime LPR Shutter Limit
+    min: 0
+    max: 16000
+    step: 500
+    initial: 4000
+    unit_of_measurement: µs
+    mode: box
+    icon: mdi:camera-iris
 
 input_button:
   bee_dashcam_scan_wifi:
@@ -415,6 +468,11 @@ rest_command:
           "exposure_profile": states("input_select.bee_dashcam_exposure_profile"),
           "exposure_comp": states("input_number.bee_dashcam_exposure_comp") | int(0),
           "thermal_guard_enabled": is_state("input_boolean.bee_dashcam_thermal_guard", "on"),
+          "aiport_enabled": is_state("input_boolean.bee_dashcam_aiport_enabled", "on"),
+          "ai_enabled": is_state("input_boolean.bee_dashcam_ai_enabled", "on"),
+          "ai_confidence": states("input_number.bee_dashcam_ai_confidence") | float(0.35),
+          "lpr_ocr_enabled": is_state("input_boolean.bee_dashcam_lpr_ocr_enabled", "on"),
+          "lpr_shutter_limit_us": states("input_number.bee_dashcam_lpr_shutter_limit_us") | int(4000),
           "onvif_events_enabled": is_state("input_boolean.bee_dashcam_onvif_events", "on"),
           "imu_trigger_enabled": is_state("input_boolean.bee_dashcam_imu_trigger", "on"),
           "imu_threshold_g": states("input_number.bee_dashcam_imu_threshold_g") | float(0.65),
@@ -529,6 +587,13 @@ template:
         state: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'motion_active', true) }}"
         availability: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) }}"
 
+      - name: Bee Dashcam AI Port Connected
+        unique_id: bee_dashcam_aiport_connected
+        device_class: connectivity
+        icon: mdi:security-network
+        state: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'aiport_connected', true) }}"
+        availability: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) }}"
+
   - sensor:
       - name: Bee Dashcam Config Sync
         unique_id: bee_dashcam_config_sync
@@ -558,6 +623,11 @@ template:
               is_state('input_boolean.bee_dashcam_auto_day_night', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_auto_day_night') == true),
               (states('input_number.bee_dashcam_exposure_comp') | int(-9)) == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_exposure_comp') | int(-8)),
               is_state('input_boolean.bee_dashcam_thermal_guard', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_thermal_guard_enabled') == true),
+              is_state('input_boolean.bee_dashcam_aiport_enabled', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_aiport_enabled') == true),
+              is_state('input_boolean.bee_dashcam_ai_enabled', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_ai_enabled') == true),
+              ((states('input_number.bee_dashcam_ai_confidence') | float(-1)) - (state_attr('sensor.bee_dashcam_telemetry', 'cfg_ai_confidence') | float(-2))) | abs < 0.02,
+              is_state('input_boolean.bee_dashcam_lpr_ocr_enabled', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_lpr_ocr_enabled') == true),
+              (states('input_number.bee_dashcam_lpr_shutter_limit_us') | int(-1)) == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_lpr_shutter_limit_us') | int(-2)),
               is_state('input_boolean.bee_dashcam_onvif_events', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_onvif_events_enabled') == true),
               is_state('input_boolean.bee_dashcam_imu_trigger', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_imu_trigger_enabled') == true),
               ((states('input_number.bee_dashcam_imu_threshold_g') | float(-1)) - (state_attr('sensor.bee_dashcam_telemetry', 'cfg_imu_threshold_g') | float(-2))) | abs < 0.01,
@@ -593,6 +663,11 @@ template:
                 ('auto_day_night', is_state('input_boolean.bee_dashcam_auto_day_night', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_auto_day_night') == true)),
                 ('exposure_comp', (states('input_number.bee_dashcam_exposure_comp') | int(-9)) == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_exposure_comp') | int(-8))),
                 ('thermal_guard', is_state('input_boolean.bee_dashcam_thermal_guard', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_thermal_guard_enabled') == true)),
+                ('aiport_enabled', is_state('input_boolean.bee_dashcam_aiport_enabled', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_aiport_enabled') == true)),
+                ('ai_enabled', is_state('input_boolean.bee_dashcam_ai_enabled', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_ai_enabled') == true)),
+                ('ai_confidence', ((states('input_number.bee_dashcam_ai_confidence') | float(-1)) - (state_attr('sensor.bee_dashcam_telemetry', 'cfg_ai_confidence') | float(-2))) | abs < 0.02),
+                ('lpr_ocr_enabled', is_state('input_boolean.bee_dashcam_lpr_ocr_enabled', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_lpr_ocr_enabled') == true)),
+                ('lpr_shutter_limit_us', (states('input_number.bee_dashcam_lpr_shutter_limit_us') | int(-1)) == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_lpr_shutter_limit_us') | int(-2))),
                 ('onvif_events', is_state('input_boolean.bee_dashcam_onvif_events', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_onvif_events_enabled') == true)),
                 ('imu_trigger', is_state('input_boolean.bee_dashcam_imu_trigger', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_imu_trigger_enabled') == true)),
                 ('imu_threshold_g', ((states('input_number.bee_dashcam_imu_threshold_g') | float(-1)) - (state_attr('sensor.bee_dashcam_telemetry', 'cfg_imu_threshold_g') | float(-2))) | abs < 0.01),
@@ -670,6 +745,40 @@ template:
         availability: >-
           {{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true)
              and state_attr('sensor.bee_dashcam_telemetry', 'bitrate_mbps') is number }}
+
+      - name: Bee Dashcam AI FPS
+        unique_id: bee_dashcam_ai_fps
+        unit_of_measurement: fps
+        state_class: measurement
+        icon: mdi:brain
+        state: "{{ state_attr('sensor.bee_dashcam_telemetry', 'ai_fps') }}"
+        availability: >-
+          {{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true)
+             and state_attr('sensor.bee_dashcam_telemetry', 'ai_fps') is number }}
+
+      - name: Bee Dashcam LPR Last Plate
+        unique_id: bee_dashcam_lpr_last_plate
+        icon: mdi:card-text-outline
+        state: "{{ state_attr('sensor.bee_dashcam_telemetry', 'lpr_last_plate') or 'None' }}"
+        attributes:
+          confidence: "{{ state_attr('sensor.bee_dashcam_telemetry', 'lpr_last_plate_conf') | default(0.0, true) }}"
+          reads: "{{ state_attr('sensor.bee_dashcam_telemetry', 'lpr_reads') | default(0, true) }}"
+          lpr_loaded: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'lpr_loaded', true) }}"
+          recent_plates: "{{ state_attr('sensor.bee_dashcam_telemetry', 'lpr_recent_plates') | default([], true) }}"
+        availability: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) }}"
+
+      - name: Bee Dashcam AI Port Events
+        unique_id: bee_dashcam_aiport_events
+        state_class: total_increasing
+        icon: mdi:shield-check-outline
+        state: "{{ state_attr('sensor.bee_dashcam_telemetry', 'aiport_events_emitted') | default(0, true) }}"
+        attributes:
+          adopted: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'aiport_adopted', true) }}"
+          controller: "{{ state_attr('sensor.bee_dashcam_telemetry', 'aiport_controller') | default('', true) }}"
+          mac: "{{ state_attr('sensor.bee_dashcam_telemetry', 'aiport_mac') | default('', true) }}"
+          active_sinks: "{{ state_attr('sensor.bee_dashcam_telemetry', 'aiport_active_sinks') | default([], true) }}"
+          last_error: "{{ state_attr('sensor.bee_dashcam_telemetry', 'aiport_last_error') | default('', true) }}"
+        availability: "{{ is_state_attr('sensor.bee_dashcam_telemetry', 'online', true) }}"
 
       - name: Bee Dashcam Speed
         unique_id: bee_dashcam_speed
@@ -884,8 +993,13 @@ automation:
           - input_select.bee_dashcam_map_region
           - input_select.bee_dashcam_video_quality
           - input_number.bee_dashcam_exposure_comp
+          - input_number.bee_dashcam_ai_confidence
+          - input_number.bee_dashcam_lpr_shutter_limit_us
           - input_number.bee_dashcam_imu_threshold_g
           - input_number.bee_dashcam_event_hold_s
+          - input_boolean.bee_dashcam_aiport_enabled
+          - input_boolean.bee_dashcam_ai_enabled
+          - input_boolean.bee_dashcam_lpr_ocr_enabled
           - input_boolean.bee_dashcam_osd_enabled
           - input_boolean.bee_dashcam_osd_datetime
           - input_boolean.bee_dashcam_osd_24h
@@ -1148,6 +1262,12 @@ automation:
                 target: { entity_id: input_number.bee_dashcam_exposure_comp }
                 data: { value: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_exposure_comp') | int(0) }}" }
               - action: input_number.set_value
+                target: { entity_id: input_number.bee_dashcam_ai_confidence }
+                data: { value: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_ai_confidence') | float(0.35) }}" }
+              - action: input_number.set_value
+                target: { entity_id: input_number.bee_dashcam_lpr_shutter_limit_us }
+                data: { value: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_lpr_shutter_limit_us') | int(4000) }}" }
+              - action: input_number.set_value
                 target: { entity_id: input_number.bee_dashcam_imu_threshold_g }
                 data: { value: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_imu_threshold_g') | float(0.65) }}" }
               - action: input_number.set_value
@@ -1173,6 +1293,12 @@ automation:
                 target: { entity_id: input_boolean.bee_dashcam_auto_day_night }
               - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_thermal_guard_enabled') else 'turn_off' }}"
                 target: { entity_id: input_boolean.bee_dashcam_thermal_guard }
+              - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_aiport_enabled') else 'turn_off' }}"
+                target: { entity_id: input_boolean.bee_dashcam_aiport_enabled }
+              - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_ai_enabled') else 'turn_off' }}"
+                target: { entity_id: input_boolean.bee_dashcam_ai_enabled }
+              - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_lpr_ocr_enabled') else 'turn_off' }}"
+                target: { entity_id: input_boolean.bee_dashcam_lpr_ocr_enabled }
               - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_onvif_events_enabled') else 'turn_off' }}"
                 target: { entity_id: input_boolean.bee_dashcam_onvif_events }
               - action: "input_boolean.{{ 'turn_on' if state_attr('sensor.bee_dashcam_telemetry', 'cfg_imu_trigger_enabled') else 'turn_off' }}"
@@ -1296,14 +1422,40 @@ automation:
             target:
               entity_id: sensor.bee_dashcam_telemetry
 
+  - id: bee_dashcam_ha_sun_exposure
+    alias: Bee Dashcam Sun Fallback Exposure
+    description: Switch day/night exposure from HA sun.sun when onboard Bee GNSS is disabled (Protect trim).
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: sun.sun
+      - trigger: state
+        entity_id: binary_sensor.bee_dashcam_online
+        to: "on"
+    conditions:
+      - condition: state
+        entity_id: binary_sensor.bee_dashcam_online
+        state: "on"
+      - condition: state
+        entity_id: input_boolean.bee_dashcam_auto_day_night
+        state: "on"
+      - condition: template
+        value_template: "{{ not is_state_attr('sensor.bee_dashcam_telemetry', 'gnss_fix', true) }}"
+    actions:
+      - action: input_select.select_option
+        target:
+          entity_id: input_select.bee_dashcam_exposure_profile
+        data:
+          option: "{{ 'day' if (state_attr('sun.sun', 'elevation') | float(0)) >= -4.0 else 'night' }}"
+
   - id: bee_dashcam_soc_temp_alert
     alias: Bee Dashcam SoC High Temperature Alert
-    description: Alert when the dashcam SoC exceeds 85 C for 2 minutes.
+    description: Alert when the dashcam SoC exceeds 88 C for 2 minutes.
     mode: single
     triggers:
       - trigger: numeric_state
         entity_id: sensor.bee_dashcam_soc_temp
-        above: 85
+        above: 88
         for: "00:02:00"
     actions:
       - action: persistent_notification.create

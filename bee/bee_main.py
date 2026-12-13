@@ -16,6 +16,7 @@ import time
 
 from api_server import ApiServer
 from ai_engine import AiEngine
+from aiport_server import AiPortServer
 from bee_osd import OsdEngine
 from bee_streamer import BeeStreamer
 from config_store import ConfigStore
@@ -82,6 +83,12 @@ def main() -> int:
     streamer = BeeStreamer(cfg_store, osd_engine, ai_engine=ai_engine)
     wifi_mgr = WifiManager()
     onvif = OnvifServer(cfg_store, streamer.get_dims, event_engine=event_engine)
+    aiport = AiPortServer(
+        cfg_store,
+        ai_engine=ai_engine,
+        wifi_mgr=wifi_mgr,
+        get_dims=streamer.get_dims,
+    )
     api = ApiServer(
         cfg_store,
         osd_engine,
@@ -90,6 +97,7 @@ def main() -> int:
         event_engine=event_engine,
         onvif_server=onvif,
         ai_engine=ai_engine,
+        aiport_server=aiport,
     )
 
     def _handle_sig(_signum: int, _frame: object) -> None:
@@ -102,6 +110,7 @@ def main() -> int:
     wifi_mgr.start_watchdog()
     event_engine.start()
     onvif.start()
+    aiport.start()
     api.start()
 
     hk_thread = threading.Thread(target=_housekeeping_loop, args=(stop_evt,), daemon=True)
@@ -111,6 +120,7 @@ def main() -> int:
         pass
 
     api.stop()
+    aiport.stop()
     onvif.stop()
     event_engine.stop()
     wifi_mgr.stop_watchdog()
