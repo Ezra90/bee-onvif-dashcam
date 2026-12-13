@@ -15,6 +15,7 @@ import threading
 import time
 
 from api_server import ApiServer
+from ai_engine import AiEngine
 from bee_osd import OsdEngine
 from bee_streamer import BeeStreamer
 from config_store import ConfigStore
@@ -76,11 +77,20 @@ def main() -> int:
     stop_evt = threading.Event()
     cfg_store = ConfigStore()
     osd_engine = OsdEngine()
+    ai_engine = AiEngine(cfg_store)
     event_engine = EventEngine(cfg_store)
-    streamer = BeeStreamer(cfg_store, osd_engine)
+    streamer = BeeStreamer(cfg_store, osd_engine, ai_engine=ai_engine)
     wifi_mgr = WifiManager()
     onvif = OnvifServer(cfg_store, streamer.get_dims, event_engine=event_engine)
-    api = ApiServer(cfg_store, osd_engine, streamer, wifi_mgr, event_engine=event_engine, onvif_server=onvif)
+    api = ApiServer(
+        cfg_store,
+        osd_engine,
+        streamer,
+        wifi_mgr,
+        event_engine=event_engine,
+        onvif_server=onvif,
+        ai_engine=ai_engine,
+    )
 
     def _handle_sig(_signum: int, _frame: object) -> None:
         stop_evt.set()

@@ -38,7 +38,7 @@ VIDEO_QUALITIES = ("high", "balanced", "cellular")
 # Per-mode encoder profile: sustainable frame rate plus main-stream bitrate
 # (kbps) for each quality tier. Values sit inside the _coerce() bounds.
 MODE_QUALITY_PRESETS: Dict[str, Dict[str, int]] = {
-    "4k_pure": {"fps": 30, "high": 15000, "balanced": 12000, "cellular": 6000},
+    "4k_pure": {"fps": 30, "high": 16000, "balanced": 12000, "cellular": 6000},
     "1440p_osd": {"fps": 15, "high": 10000, "balanced": 8000, "cellular": 4000},
     "1080p_osd": {"fps": 20, "high": 8000, "balanced": 6000, "cellular": 3000},
     "720p_osd": {"fps": 30, "high": 5500, "balanced": 4000, "cellular": 2000},
@@ -67,7 +67,7 @@ DEFAULTS: Dict[str, Any] = {
     "video_quality": "balanced",
     "fps": 20,
     "bitrate_kbps": 6000,
-    "sub_bitrate_kbps": 500,
+    "sub_bitrate_kbps": 800,
     "osd_enabled": True,
     "osd_show_datetime": True,
     "osd_24h": True,
@@ -91,6 +91,10 @@ DEFAULTS: Dict[str, Any] = {
     "imu_trigger_enabled": True,
     "imu_threshold_g": 0.65,
     "event_hold_s": 15,
+    "ai_enabled": True,
+    "ai_confidence": 0.35,
+    "ai_model_path": "/data/zoo_v2/privacy.blob",
+    "lpr_shutter_limit_us": 8000,
     "onvif_user": "protect",
     "onvif_port": 8080,
     "onvif_enable_port_80": True,
@@ -197,6 +201,7 @@ class ConfigStore:
             "thermal_guard_enabled",
             "onvif_events_enabled",
             "imu_trigger_enabled",
+            "ai_enabled",
             "onvif_enable_port_80",
         ):
             if isinstance(val, str):
@@ -204,7 +209,9 @@ class ConfigStore:
             return bool(val)
         if key == "imu_threshold_g":
             return round(max(0.15, min(3.0, float(val))), 2)
-        if key in ("fps", "bitrate_kbps", "sub_bitrate_kbps", "exposure_comp", "event_hold_s"):
+        if key == "ai_confidence":
+            return round(max(0.15, min(0.90, float(val))), 2)
+        if key in ("fps", "bitrate_kbps", "sub_bitrate_kbps", "exposure_comp", "event_hold_s", "lpr_shutter_limit_us"):
             iv = int(round(float(val)))
             if key == "fps":
                 return max(5, min(30, iv))
@@ -216,6 +223,13 @@ class ConfigStore:
                 return max(-4, min(4, iv))
             if key == "event_hold_s":
                 return max(5, min(60, iv))
+            if key == "lpr_shutter_limit_us":
+                return max(0, min(33000, iv))
+        if key == "ai_model_path":
+            path = str(val).strip()[:256]
+            if not path or ".." in path:
+                return "/data/zoo_v2/privacy.blob"
+            return path
         if key == "mode":
             s = str(val).strip().lower()
             return s if s in STREAM_MODES else "1080p_osd"

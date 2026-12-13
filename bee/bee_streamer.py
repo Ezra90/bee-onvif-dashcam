@@ -33,6 +33,7 @@ import cv2
 import depthai as dai
 import numpy as np
 
+from ai_engine import load_model_metadata
 from bee_osd import OsdEngine, stamp_nv12
 from config_store import ConfigStore
 from event_engine import compute_solar_elevation_deg, solar_exposure_profile
@@ -142,9 +143,15 @@ class _FfmpegRtspPipe:
 class BeeStreamer:
     """Runs DepthAI capture + OSD stamping + H.264 encoding with stall watchdog."""
 
-    def __init__(self, config_store: ConfigStore, osd_engine: OsdEngine) -> None:
+    def __init__(
+        self,
+        config_store: ConfigStore,
+        osd_engine: OsdEngine,
+        ai_engine: Optional[Any] = None,
+    ) -> None:
         self.config_store = config_store
         self.osd_engine = osd_engine
+        self.ai_engine = ai_engine
 
         self._stop_evt = threading.Event()
         self._reload_evt = threading.Event()
@@ -306,6 +313,27 @@ class BeeStreamer:
             eff_ev = max(-4, min(4, ev - 1 if prof == "night" else ev))
             ctrl.setAutoExposureEnable()
             ctrl.setAutoExposureCompensation(eff_ev)
+            try:
+                ctrl.setSharpness(2)
+            except Exception:
+                pass
+            try:
+                ctrl.setLumaDenoise(1)
+            except Exception:
+                pass
+            try:
+                ctrl.setChromaDenoise(2)
+            except Exception:
+                pass
+            limit_us = int(cfg.get("lpr_shutter_limit_us", 8000))
+            if limit_us > 0:
+                eff_limit = limit_us if prof == "day" else min(16000, max(limit_us * 2, 12000))
+                try:
+                    limit_fn = getattr(ctrl, "setAutoExposureLimit", None)
+                    if callable(limit_fn):
+                        limit_fn(eff_limit)
+                except Exception:
+                    pass
             q.send(ctrl)
         except Exception:
             pass
@@ -409,19 +437,19 @@ class BeeStreamer:
         # IMX412 on this hardware requires stereo mono FSYNC peers to clock ColorCamera frames.
         mono_l = pipeline.create(dai.node.MonoCamera)
         mono_l.setBoardSocket(dai.CameraBoardSocket.CAM_B)
-        mono_l.setResolution(dai.MonoCameraProperties.SensorResolution.THE_800_P)
+        mono_l.setResolution(dai.MonoCameraProperties.SensorResolution.THE_400_P)
         mono_l.setFps(fps)
 
         mono_r = pipeline.create(dai.node.MonoCamera)
         mono_r.setBoardSocket(dai.CameraBoardSocket.CAM_C)
-        mono_r.setResolution(dai.MonoCameraProperties.SensorResolution.THE_800_P)
+        mono_r.setResolution(dai.MonoCameraProperties.SensorResolution.THE_400_P)
         mono_r.setFps(fps)
 
         enc_main = pipeline.create(dai.node.VideoEncoder)
-        enc_main.setDefaultProfilePreset(fps, dai.VideoEncoderProperties.Profile.H264_MAIN)
+        enc_main.setDefaultProfilePreset(fps, dai.VideoEncoderProperties.Profile.H264_HIGH)
         enc_main.setRateControlMode(dai.VideoEncoderProperties.RateControlMode.CBR)
         enc_main.setBitrateKbps(bitrate_kbps)
-        enc_main.setKeyframeFrequency(fps)
+        enc_main.setKeyframeFrequency(fps * 2)
         enc_main.setNumBFrames(0)
         enc_main.setNumFramesPool(16)
 
@@ -458,6 +486,44 @@ class BeeStreamer:
         xout_sub.setStreamName("sub")
         enc_sub.bitstream.link(xout_sub.input)
 
+        cfg_now = self.config_store.get()
+        ai_enabled = self.ai_engine is not None and bool(cfg_now.get("ai_enabled", True))
+        model_path = str(cfg_now.get("ai_model_path", "/data/zoo_v2/privacy.blob"))
+        ai_active = False
+        ai_nn_size = 640
+        if ai_enabled and os.path.isfile(model_path):
+            meta = load_model_metadata(model_path)
+            ai_nn_size = int(meta["input_size"])
+            ai_conf = max(float(cfg_now.get("ai_confidence", meta["confidence_threshold"])), 0.15)
+            manip_ai = pipeline.create(dai.node.ImageManip)
+            manip_ai.initialConfig.setResizeThumbnail(ai_nn_size, ai_nn_size)
+            manip_ai.initialConfig.setFrameType(dai.ImgFrame.Type.BGR888p)
+            manip_ai.setMaxOutputFrameSize(ai_nn_size * ai_nn_size * 3)
+            manip_ai.inputImage.setQueueSize(1)
+            manip_ai.inputImage.setBlocking(False)
+            cam.preview.link(manip_ai.inputImage)
+
+            yolo = pipeline.create(dai.node.YoloDetectionNetwork)
+            yolo.setBlobPath(model_path)
+            yolo.input.setQueueSize(1)
+            yolo.input.setBlocking(False)
+            yolo.setNumInferenceThreads(1)
+            yolo.setNumClasses(int(meta["num_classes"]))
+            yolo.setCoordinateSize(int(meta["coord_size"]))
+            yolo.setConfidenceThreshold(ai_conf)
+            yolo.setIouThreshold(float(meta["iou_threshold"]))
+            yolo.setNumNCEPerInferenceThread(int(meta["vpu_shaves"]))
+            manip_ai.out.link(yolo.input)
+
+            xout_ai = pipeline.create(dai.node.XLinkOut)
+            xout_ai.setStreamName("ai_det")
+            yolo.out.link(xout_ai.input)
+            ai_active = True
+            self.ai_engine.mark_pipeline_state(True, model_path=model_path, labels=meta["labels"])
+        elif self.ai_engine is not None:
+            reason = "" if not ai_enabled else f"model missing: {model_path}"
+            self.ai_engine.mark_pipeline_state(False, model_path=model_path, error=reason)
+
         main_pipe = _FfmpegRtspPipe(f"rtsp://127.0.0.1:{rtsp_port}/main", fps)
         sub_pipe = _FfmpegRtspPipe(f"rtsp://127.0.0.1:{rtsp_port}/sub", fps)
 
@@ -488,6 +554,7 @@ class BeeStreamer:
 
                 q_h264 = device.getOutputQueue(name="h264", maxSize=16, blocking=False)
                 q_sub = device.getOutputQueue(name="sub", maxSize=16, blocking=False)
+                q_ai = device.getOutputQueue(name="ai_det", maxSize=4, blocking=False) if ai_active else None
 
                 threads = [t_snap_bg]
                 if osd_mode:
@@ -603,6 +670,13 @@ class BeeStreamer:
                         sub_pipe.write(bytes(spkt.getData()))
                         win_sub_frames += 1
 
+                    if q_ai is not None and self.ai_engine is not None:
+                        while True:
+                            apkt = q_ai.tryGet()
+                            if apkt is None:
+                                break
+                            self.ai_engine.ingest(list(apkt.detections), src_w=640, src_h=360, nn_size=ai_nn_size)
+
                     now_t = time.monotonic()
                     self._check_auto_exposure(now_t)
                     if self._check_thermal_guard(now_t):
@@ -635,5 +709,7 @@ class BeeStreamer:
                     t.join(timeout=1.0)
         finally:
             session_stop.set()
+            if self.ai_engine is not None:
+                self.ai_engine.mark_pipeline_state(False)
             main_pipe.close()
             sub_pipe.close()

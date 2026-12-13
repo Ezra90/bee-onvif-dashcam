@@ -79,6 +79,7 @@ class ApiServer:
         wifi_mgr: WifiManager,
         event_engine: Optional[Any] = None,
         onvif_server: Optional[Any] = None,
+        ai_engine: Optional[Any] = None,
     ) -> None:
         self.config_store = config_store
         self.osd_engine = osd_engine
@@ -86,6 +87,7 @@ class ApiServer:
         self.wifi_mgr = wifi_mgr
         self.event_engine = event_engine
         self.onvif_server = onvif_server
+        self.ai_engine = ai_engine
         self._server = None
         self._thread: Optional[threading.Thread] = None
 
@@ -162,6 +164,11 @@ class ApiServer:
             events["onvif_subscribers"] = (
                 parent.onvif_server.get_subscriber_count() if parent.onvif_server is not None else 0
             )
+            ai_status: Dict[str, Any] = (
+                parent.ai_engine.get_status()
+                if parent.ai_engine is not None
+                else {"enabled": False, "model_loaded": False}
+            )
             cur_ip = wifi.get("ip") or (parent.onvif_server._current_ip() if parent.onvif_server is not None else "")
             onvif_port = int(cfg.get("onvif_port", 8080))
             rtsp_port = int(cfg.get("rtsp_port", 8554))
@@ -192,6 +199,7 @@ class ApiServer:
                 "telemetry": telem,
                 "wifi": wifi,
                 "events": events,
+                "ai": ai_status,
                 "onvif": onvif_info,
                 "map_update": map_job,
             })
@@ -213,7 +221,17 @@ class ApiServer:
             updated = parent.config_store.update(patch)
             cfg_hash = parent.config_store.get_config_hash()
 
-            reload_keys = ("mode", "video_quality", "fps", "bitrate_kbps", "sub_bitrate_kbps", "orientation")
+            reload_keys = (
+                "mode",
+                "video_quality",
+                "fps",
+                "bitrate_kbps",
+                "sub_bitrate_kbps",
+                "orientation",
+                "ai_enabled",
+                "ai_confidence",
+                "ai_model_path",
+            )
             needs_reload = any(prev.get(k) != updated.get(k) for k in reload_keys)
             if needs_reload:
                 parent.streamer.request_reload()
@@ -222,6 +240,7 @@ class ApiServer:
                 prev.get("exposure_profile") != updated.get("exposure_profile")
                 or prev.get("exposure_comp") != updated.get("exposure_comp")
                 or prev.get("auto_day_night") != updated.get("auto_day_night")
+                or prev.get("lpr_shutter_limit_us") != updated.get("lpr_shutter_limit_us")
             ):
                 parent.streamer.apply_exposure()
                 ack = parent._record_action(f"Config & exposure saved ({cfg_hash})")

@@ -65,6 +65,7 @@ for mod_name in (
 if "werkzeug" in sys.modules and "werkzeug.serving" in sys.modules:
     setattr(sys.modules["werkzeug"], "serving", sys.modules["werkzeug.serving"])
 
+import ai_engine  # noqa: E402
 import bee_main  # noqa: E402
 import bee_osd  # noqa: E402
 import config_store  # noqa: E402
@@ -136,7 +137,7 @@ class TestConfigStore(unittest.TestCase):
             self.assertEqual((cfg["fps"], cfg["bitrate_kbps"]), (20, 6000))
 
             hi = cs.update({"mode": "4k_pure", "video_quality": "high"})
-            self.assertEqual((hi["fps"], hi["bitrate_kbps"]), (30, 15000))
+            self.assertEqual((hi["fps"], hi["bitrate_kbps"]), (30, 16000))
 
             cell = cs.update({"mode": "1440p_osd", "video_quality": "cellular"})
             self.assertEqual((cell["fps"], cell["bitrate_kbps"]), (15, 4000))
@@ -167,6 +168,26 @@ class TestConfigStore(unittest.TestCase):
             cs2 = config_store.ConfigStore(path=path)
             cs2.update({"fps": 10})
             self.assertEqual(config_store.ConfigStore(path=path).get()["fps"], 10)
+
+    def test_ai_config_defaults_and_coercion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cs = config_store.ConfigStore(path=os.path.join(td, "config.json"))
+            cfg = cs.get()
+            self.assertTrue(cfg["ai_enabled"])
+            self.assertEqual(cfg["sub_bitrate_kbps"], 800)
+            self.assertAlmostEqual(cfg["ai_confidence"], 0.35)
+            self.assertEqual(cfg["lpr_shutter_limit_us"], 8000)
+
+            upd = cs.update({
+                "ai_enabled": "false",
+                "ai_confidence": 0.05,
+                "lpr_shutter_limit_us": 50000,
+                "ai_model_path": "../bad/path.blob",
+            })
+            self.assertFalse(upd["ai_enabled"])
+            self.assertAlmostEqual(upd["ai_confidence"], 0.15)
+            self.assertEqual(upd["lpr_shutter_limit_us"], 33000)
+            self.assertEqual(upd["ai_model_path"], "/data/zoo_v2/privacy.blob")
 
 
 class TestWifiManager(unittest.TestCase):
@@ -572,6 +593,63 @@ class TestOnvifPullPoint(unittest.TestCase):
             st, _ = soap("<wsnt:Unsubscribe/>", path=sub_path)
             self.assertEqual(st, 200)
             self.assertEqual(srv.get_subscriber_count(), 0)
+
+
+class TestAiEngine(unittest.TestCase):
+    """Verify VPU detection unletterboxing, Protect class mapping, IoU tracking, and status."""
+
+    def test_unletterbox_and_class_tracking(self) -> None:
+        # 640x360 thumbnail inside 640x640 has y in [140..500] / 640 => [0.21875..0.78125]
+        box = ai_engine.unletterbox_box(0.25, 0.21875, 0.75, 0.78125, src_w=640, src_h=360, nn_size=640)
+        self.assertEqual(box, (0.25, 0.0, 0.75, 1.0))
+
+        with tempfile.TemporaryDirectory() as td:
+            blob_path = os.path.join(td, "privacy.blob")
+            meta_path = os.path.join(td, "privacy.json")
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "nn_config": {
+                        "input_size": "640x640",
+                        "NN_specific_metadata": {"classes": 8, "coordinates": 4, "iou_threshold": 0.8, "confidence_threshold": 0.3},
+                    },
+                    "mappings": {"labels": ["face", "person", "license-plate", "car", "bus", "truck", "motorcycle", "bicycle"]},
+                }, f)
+            meta = ai_engine.load_model_metadata(blob_path)
+            self.assertEqual(meta["num_classes"], 8)
+            self.assertEqual(meta["input_size"], 640)
+
+            cs = config_store.ConfigStore(path=os.path.join(td, "config.json"))
+            eng = ai_engine.AiEngine(cs, iou_thresh=0.35, track_ttl_s=1.0)
+            eng.mark_pipeline_state(True, model_path=blob_path, labels=meta["labels"])
+
+            # Frame 1: person (idx 1), car (idx 3), plate (idx 2), low-conf face filtered out
+            tracks1 = eng.ingest([
+                {"label": 0, "confidence": 0.20, "xmin": 0.1, "ymin": 0.3, "xmax": 0.2, "ymax": 0.4},
+                {"label": 1, "confidence": 0.82, "xmin": 0.1, "ymin": 0.3, "xmax": 0.2, "ymax": 0.6},
+                {"label": 3, "confidence": 0.91, "xmin": 0.4, "ymin": 0.4, "xmax": 0.7, "ymax": 0.7},
+                {"label": 2, "confidence": 0.76, "xmin": 0.5, "ymin": 0.6, "xmax": 0.6, "ymax": 0.65},
+            ], now_ts=10.0)
+            self.assertEqual(len(tracks1), 3)
+            st = eng.get_status(now_ts=10.1)
+            self.assertTrue(st["model_loaded"])
+            self.assertEqual(st["total_detections"], 3)
+            self.assertEqual(st["counts"]["person"], 1)
+            self.assertEqual(st["counts"]["vehicle"], 1)
+            self.assertEqual(st["counts"]["licensePlate"], 1)
+
+            # Frame 2 (0.2s later): truck slightly shifted over same vehicle bbox keeps same track_id
+            tracks2 = eng.ingest([
+                {"label": 5, "confidence": 0.88, "xmin": 0.41, "ymin": 0.41, "xmax": 0.71, "ymax": 0.71},
+            ], now_ts=10.2)
+            veh_ids_1 = {t["track_id"] for t in tracks1 if t["protect_class"] == "vehicle"}
+            veh_ids_2 = {t["track_id"] for t in tracks2 if t["protect_class"] == "vehicle"}
+            self.assertEqual(veh_ids_1, veh_ids_2)
+            self.assertEqual(eng.get_status(now_ts=10.3)["total_detections"], 3)
+
+            # After TTL expires, stale tracks clear cleanly
+            tracks3 = eng.ingest([], now_ts=12.5)
+            self.assertEqual(tracks3, [])
+            self.assertGreater(eng.get_status(now_ts=12.6)["ai_fps"], 0.0)
 
 
 if __name__ == "__main__":
