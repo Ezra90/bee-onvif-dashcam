@@ -213,7 +213,7 @@ class ApiServer:
             updated = parent.config_store.update(patch)
             cfg_hash = parent.config_store.get_config_hash()
 
-            reload_keys = ("mode", "fps", "bitrate_kbps", "sub_bitrate_kbps", "orientation")
+            reload_keys = ("mode", "video_quality", "fps", "bitrate_kbps", "sub_bitrate_kbps", "orientation")
             needs_reload = any(prev.get(k) != updated.get(k) for k in reload_keys)
             if needs_reload:
                 parent.streamer.request_reload()

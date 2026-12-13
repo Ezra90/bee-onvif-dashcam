@@ -127,6 +127,47 @@ class TestConfigStore(unittest.TestCase):
             self.assertEqual(reverted["osd_bg_style"], "translucent")
             self.assertEqual(reverted["timezone"], "UTC")
 
+    def test_video_quality_auto_tuning(self) -> None:
+        """Mode/quality changes resolve fps+bitrate; explicit API overrides still win."""
+        with tempfile.TemporaryDirectory() as td:
+            cs = config_store.ConfigStore(path=os.path.join(td, "config.json"))
+            cfg = cs.get()
+            self.assertEqual(cfg["video_quality"], "balanced")
+            self.assertEqual((cfg["fps"], cfg["bitrate_kbps"]), (20, 6000))
+
+            hi = cs.update({"mode": "4k_pure", "video_quality": "high"})
+            self.assertEqual((hi["fps"], hi["bitrate_kbps"]), (30, 15000))
+
+            cell = cs.update({"mode": "1440p_osd", "video_quality": "cellular"})
+            self.assertEqual((cell["fps"], cell["bitrate_kbps"]), (15, 4000))
+
+            # Quality-only change keeps mode and re-resolves bitrate
+            bal = cs.update({"video_quality": "bogus"})
+            self.assertEqual(bal["video_quality"], "balanced")
+            self.assertEqual((bal["fps"], bal["bitrate_kbps"]), (15, 8000))
+
+            # Explicit power-user override in the same patch is honoured
+            ovr = cs.update({"mode": "720p_osd", "fps": 12, "bitrate_kbps": 2500})
+            self.assertEqual((ovr["fps"], ovr["bitrate_kbps"]), (12, 2500))
+
+            # Unrelated updates must not clobber the override
+            same = cs.update({"label": "Rear"})
+            self.assertEqual((same["fps"], same["bitrate_kbps"]), (12, 2500))
+
+    def test_legacy_config_migrates_to_tuned_profile(self) -> None:
+        """Pre-video_quality configs snap hand-picked fps/bitrate to the balanced preset."""
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "config.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"mode": "1440p_osd", "fps": 20, "bitrate_kbps": 6000}, f)
+            cfg = config_store.ConfigStore(path=path).get()
+            self.assertEqual(cfg["video_quality"], "balanced")
+            self.assertEqual((cfg["fps"], cfg["bitrate_kbps"]), (15, 8000))
+            # Second load must not re-migrate (video_quality now persisted)
+            cs2 = config_store.ConfigStore(path=path)
+            cs2.update({"fps": 10})
+            self.assertEqual(config_store.ConfigStore(path=path).get()["fps"], 10)
+
 
 class TestWifiManager(unittest.TestCase):
     """Verify wpa_cli scan parsing and safe secondary-backup conf rewriting."""
@@ -234,6 +275,7 @@ class TestHaPoller(unittest.TestCase):
                 "config": {
                     "label": "Front Dashcam",
                     "mode": "1440p_osd",
+                    "video_quality": "high",
                     "fps": 20,
                     "bitrate_kbps": 6000,
                     "osd_enabled": True,
@@ -343,6 +385,7 @@ class TestHaPoller(unittest.TestCase):
                 self.assertTrue(flat["online"])
                 self.assertEqual(flat["config_hash"], "a1b2c3d4")
                 self.assertEqual(flat["cfg_orientation"], "rotate_180")
+                self.assertEqual(flat["cfg_video_quality"], "high")
                 self.assertEqual(flat["cfg_osd_bg_style"], "solid")
                 self.assertEqual(flat["disk_free_gb"], 28.4)
                 self.assertTrue(flat["thermal_throttled"])

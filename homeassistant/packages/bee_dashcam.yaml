@@ -51,6 +51,7 @@ command_line:
         - speed_unit
         - cfg_label
         - cfg_mode
+        - cfg_video_quality
         - cfg_fps
         - cfg_bitrate_kbps
         - cfg_osd_enabled
@@ -221,12 +222,23 @@ input_select:
   bee_dashcam_mode:
     name: Stream Mode
     options:
-      - 1080p_osd
-      - 1440p_osd
-      - 720p_osd
       - 4k_pure
+      - 1440p_osd
+      - 1080p_osd
+      - 720p_osd
     initial: 1080p_osd
     icon: mdi:video-high-definition
+  # Frame rate + bitrate are auto-tuned on the Bee per stream mode; users only
+  # pick a quality tier so they cannot select combinations the encoder or a
+  # cellular uplink cannot sustain.
+  bee_dashcam_video_quality:
+    name: Video Quality
+    options:
+      - high
+      - balanced
+      - cellular
+    initial: balanced
+    icon: mdi:quality-high
   bee_dashcam_orientation:
     name: Camera Orientation
     options:
@@ -309,24 +321,6 @@ input_select:
     icon: mdi:map-search-outline
 
 input_number:
-  bee_dashcam_fps:
-    name: Target FPS
-    min: 10
-    max: 30
-    step: 1
-    initial: 20
-    unit_of_measurement: fps
-    mode: slider
-    icon: mdi:framerate
-  bee_dashcam_bitrate_kbps:
-    name: Main Bitrate
-    min: 2000
-    max: 14000
-    step: 500
-    initial: 6000
-    unit_of_measurement: kbps
-    mode: slider
-    icon: mdi:bitrate
   bee_dashcam_exposure_comp:
     name: Exposure Compensation
     min: -4
@@ -398,8 +392,7 @@ rest_command:
           "label": states("input_text.bee_dashcam_label"),
           "mode": states("input_select.bee_dashcam_mode"),
           "orientation": states("input_select.bee_dashcam_orientation"),
-          "fps": states("input_number.bee_dashcam_fps") | int(20),
-          "bitrate_kbps": states("input_number.bee_dashcam_bitrate_kbps") | int(6000),
+          "video_quality": states("input_select.bee_dashcam_video_quality"),
           "osd_enabled": is_state("input_boolean.bee_dashcam_osd_enabled", "on"),
           "osd_show_datetime": is_state("input_boolean.bee_dashcam_osd_datetime", "on"),
           "osd_24h": is_state("input_boolean.bee_dashcam_osd_24h", "on"),
@@ -548,8 +541,7 @@ template:
               states('input_text.bee_dashcam_label') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_label'),
               states('input_select.bee_dashcam_mode') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_mode'),
               states('input_select.bee_dashcam_orientation') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_orientation'),
-              (states('input_number.bee_dashcam_fps') | int(-1)) == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_fps') | int(-2)),
-              (states('input_number.bee_dashcam_bitrate_kbps') | int(-1)) == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_bitrate_kbps') | int(-2)),
+              states('input_select.bee_dashcam_video_quality') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_video_quality'),
               is_state('input_boolean.bee_dashcam_osd_enabled', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_enabled') == true),
               is_state('input_boolean.bee_dashcam_osd_datetime', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_show_datetime') == true),
               is_state('input_boolean.bee_dashcam_osd_24h', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_24h') == true),
@@ -584,8 +576,7 @@ template:
                 ('label', states('input_text.bee_dashcam_label') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_label')),
                 ('mode', states('input_select.bee_dashcam_mode') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_mode')),
                 ('orientation', states('input_select.bee_dashcam_orientation') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_orientation')),
-                ('fps', (states('input_number.bee_dashcam_fps') | int(-1)) == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_fps') | int(-2))),
-                ('bitrate_kbps', (states('input_number.bee_dashcam_bitrate_kbps') | int(-1)) == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_bitrate_kbps') | int(-2))),
+                ('video_quality', states('input_select.bee_dashcam_video_quality') == state_attr('sensor.bee_dashcam_telemetry', 'cfg_video_quality')),
                 ('osd_enabled', is_state('input_boolean.bee_dashcam_osd_enabled', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_enabled') == true)),
                 ('osd_datetime', is_state('input_boolean.bee_dashcam_osd_datetime', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_show_datetime') == true)),
                 ('osd_24h', is_state('input_boolean.bee_dashcam_osd_24h', 'on') == (state_attr('sensor.bee_dashcam_telemetry', 'cfg_osd_24h') == true)),
@@ -891,8 +882,7 @@ automation:
           - input_select.bee_dashcam_speed_unit
           - input_select.bee_dashcam_exposure_profile
           - input_select.bee_dashcam_map_region
-          - input_number.bee_dashcam_fps
-          - input_number.bee_dashcam_bitrate_kbps
+          - input_select.bee_dashcam_video_quality
           - input_number.bee_dashcam_exposure_comp
           - input_number.bee_dashcam_imu_threshold_g
           - input_number.bee_dashcam_event_hold_s
@@ -1151,12 +1141,9 @@ automation:
               - action: input_select.select_option
                 target: { entity_id: input_select.bee_dashcam_speed_unit }
                 data: { option: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_speed_unit') }}" }
-              - action: input_number.set_value
-                target: { entity_id: input_number.bee_dashcam_fps }
-                data: { value: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_fps') | int(20) }}" }
-              - action: input_number.set_value
-                target: { entity_id: input_number.bee_dashcam_bitrate_kbps }
-                data: { value: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_bitrate_kbps') | int(6000) }}" }
+              - action: input_select.select_option
+                target: { entity_id: input_select.bee_dashcam_video_quality }
+                data: { option: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_video_quality') | default('balanced', true) }}" }
               - action: input_number.set_value
                 target: { entity_id: input_number.bee_dashcam_exposure_comp }
                 data: { value: "{{ state_attr('sensor.bee_dashcam_telemetry', 'cfg_exposure_comp') | int(0) }}" }

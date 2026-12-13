@@ -5,7 +5,7 @@
 
 title: Dashcam
 views:
-  - title: "{{ states('input_text.bee_dashcam_label') | default('Dashcam', true) }}"
+  - title: Dashcam
     path: overview
     icon: mdi:car-esp
     type: sections
@@ -179,10 +179,8 @@ views:
                 name: Stream Mode
               - entity: input_select.bee_dashcam_orientation
                 name: Camera Orientation
-              - entity: input_number.bee_dashcam_fps
-                name: Target FPS
-              - entity: input_number.bee_dashcam_bitrate_kbps
-                name: Main Bitrate
+              - entity: input_select.bee_dashcam_video_quality
+                name: Video Quality
               - entity: input_boolean.bee_dashcam_auto_day_night
                 name: Auto Day/Night
               - entity: input_select.bee_dashcam_exposure_profile

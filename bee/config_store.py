@@ -16,6 +16,11 @@ Design Decisions:
       `onvif_pass` on first launch rather than shipping default passwords.
     - Enforces mode/range bounds on every write so malformed Home Assistant or
       API inputs cannot crash the DepthAI pipeline.
+    - Frame rate and main bitrate are auto-tuned per stream mode from a simple
+      `video_quality` tier (high / balanced / cellular) so end users cannot
+      pick combinations the Myriad X encoder or a cellular uplink cannot
+      sustain. Explicit `fps` / `bitrate_kbps` API overrides still win when
+      supplied in the same patch (power-user escape hatch).
 """
 
 import hashlib
@@ -23,9 +28,28 @@ import json
 import os
 import secrets
 import threading
-from typing import Any, Dict
+from typing import Any, Dict, Tuple
 
 DEFAULT_CONFIG_PATH = "/data/bee-onvif/config.json"
+
+STREAM_MODES = ("4k_pure", "1440p_osd", "1080p_osd", "720p_osd")
+VIDEO_QUALITIES = ("high", "balanced", "cellular")
+
+# Per-mode encoder profile: sustainable frame rate plus main-stream bitrate
+# (kbps) for each quality tier. Values sit inside the _coerce() bounds.
+MODE_QUALITY_PRESETS: Dict[str, Dict[str, int]] = {
+    "4k_pure": {"fps": 30, "high": 15000, "balanced": 12000, "cellular": 6000},
+    "1440p_osd": {"fps": 15, "high": 10000, "balanced": 8000, "cellular": 4000},
+    "1080p_osd": {"fps": 20, "high": 8000, "balanced": 6000, "cellular": 3000},
+    "720p_osd": {"fps": 30, "high": 5500, "balanced": 4000, "cellular": 2000},
+}
+
+
+def resolve_stream_profile(mode: str, quality: str) -> Tuple[int, int]:
+    """Return the (fps, bitrate_kbps) pair tuned for a stream mode + quality tier."""
+    preset = MODE_QUALITY_PRESETS.get(mode, MODE_QUALITY_PRESETS["1080p_osd"])
+    tier = quality if quality in VIDEO_QUALITIES else "balanced"
+    return preset["fps"], preset[tier]
 
 _HASH_EXCLUDED = {
     "api_token",
@@ -40,6 +64,7 @@ _HASH_EXCLUDED = {
 DEFAULTS: Dict[str, Any] = {
     "label": "Front Dashcam",
     "mode": "1080p_osd",
+    "video_quality": "balanced",
     "fps": 20,
     "bitrate_kbps": 6000,
     "sub_bitrate_kbps": 500,
@@ -93,6 +118,12 @@ class ConfigStore:
                     data = json.load(f)
 
             changed = False
+            # One-time migration: configs written before video_quality existed
+            # carry hand-picked fps/bitrate; snap them to the tuned profile.
+            if "video_quality" not in data:
+                mode = self._coerce("mode", data.get("mode", DEFAULTS["mode"]))
+                data["fps"], data["bitrate_kbps"] = resolve_stream_profile(mode, "balanced")
+                changed = True
             for k, v in DEFAULTS.items():
                 if k not in data:
                     data[k] = v
@@ -141,6 +172,12 @@ class ConfigStore:
             for k, v in patch.items():
                 if k in DEFAULTS:
                     merged[k] = self._coerce(k, v)
+            if "mode" in patch or "video_quality" in patch:
+                fps, bitrate = resolve_stream_profile(merged["mode"], merged["video_quality"])
+                if "fps" not in patch:
+                    merged["fps"] = fps
+                if "bitrate_kbps" not in patch:
+                    merged["bitrate_kbps"] = bitrate
             self._cfg = merged
             self._write_atomic(merged)
             return dict(self._cfg)
@@ -181,7 +218,10 @@ class ConfigStore:
                 return max(5, min(60, iv))
         if key == "mode":
             s = str(val).strip().lower()
-            return s if s in ("1080p_osd", "1440p_osd", "720p_osd", "4k_pure") else "1080p_osd"
+            return s if s in STREAM_MODES else "1080p_osd"
+        if key == "video_quality":
+            s = str(val).strip().lower()
+            return s if s in VIDEO_QUALITIES else "balanced"
         if key == "osd_position":
             s = str(val).strip().lower()
             return s if s in ("top_left", "bottom_left") else "top_left"

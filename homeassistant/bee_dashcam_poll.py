@@ -157,6 +157,7 @@ def main() -> int:
         # Echoed Bee config fields for Home Assistant sync verification
         "cfg_label": cfg.get("label", ""),
         "cfg_mode": cfg.get("mode", ""),
+        "cfg_video_quality": cfg.get("video_quality", "balanced"),
         "cfg_fps": cfg.get("fps"),
         "cfg_bitrate_kbps": cfg.get("bitrate_kbps"),
         "cfg_osd_enabled": bool(cfg.get("osd_enabled", True)),
