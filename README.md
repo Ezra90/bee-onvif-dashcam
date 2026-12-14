@@ -102,10 +102,10 @@ chmod +x scripts/install.sh scripts/uninstall.sh
 ```
 
 `install.sh --profile protect` automatically:
-1. Downloads and SHA-256 verifies `mediamtx v1.22.1` (ARM64).
+1. Downloads and SHA-256 verifies `mediamtx v1.22.1` (ARM64), the `cct_xs_relu_v1_global.onnx` neural license-plate OCR model, and vendored `onnxruntime 1.10.0` + `flatbuffers 2.0` wheels into `/data/bee-onvif/vendor/`.
 2. Backs up `/etc/wpa_supplicant.conf` to `/data/bee-onvif/backup/`.
 3. Disables stock cloud/OTA daemons (`map-ai`, `video-processor`, `beekeeper-plugin`, `odc-api`, `mender-client`, `hivemapper-folder-purger`, `mitmproxy`, `configurator`) plus unused telemetry units (`hivemapper-data-logger`, `redis-handler`, `redis`, `collectd`, `rm_vpu_daemon`, `cpu-mem-logger`, `ping`, `vnstat`) while keeping `depthai_gate` and `hostapd` (recovery AP) intact.
-4. Installs and starts `bee-mediamtx.service` and `bee-onvif.service`, setting `mode: 4k_pure`, `video_quality: high`, `aiport_enabled: true`, `ai_enabled: true`.
+4. Installs and starts `bee-mediamtx.service` and `bee-onvif.service`, setting `mode: 4k_pure`, `video_quality: high`, `aiport_enabled: true`, `ai_enabled: true`, and `lpr_ocr_enabled: true`.
 5. Generates unique random `onvif_pass` and `api_token` values on `/data/bee-onvif/config.json` (`0600`) and prints your Home Assistant `secrets.yaml` snippet.
 
 ### 2. Adopt in UniFi Protect
@@ -164,6 +164,7 @@ This project builds on community discoveries, hardware documentation, and open-s
 - **[Hivemapper](https://github.com/Hivemapper) / Bee Maps Ecosystem:** Insights from `odc-api`, `bee-plugins`, and onboard DepthAI `ImageSelectorV2` pipeline parameters (`CAM_A`/`CAM_B`/`CAM_C` FSYNC and 64-byte alignment requirements).
 - **[Luxonis DepthAI](https://docs.luxonis.com/):** `OAK-SOM-Pro-S3` VPU runtime and hardware H.264 encoder pipeline.
 - **[bluenviron/mediamtx](https://github.com/bluenviron/mediamtx):** Lightweight zero-dependency RTSP server for ARM64.
+- **[ankandrew/fast-plate-ocr](https://github.com/ankandrew/fast-plate-ocr) & [ONNX Runtime](https://onnxruntime.ai/):** Global `cct_xs_relu_v1_global` plate OCR neural architecture and ARM64 CPU runtime powering on-device 4K crop plate reads.
 - **[OpenStreetMap](https://www.openstreetmap.org/copyright) Contributors (ODbL) & [Geofabrik](https://download.geofabrik.de/):** Free `.gpkg.zip` road, speed-limit (`maxspeed`), and place extracts powering offline geocoding.
 - **[FFmpeg](https://ffmpeg.org/), [OpenCV](https://opencv.org/), [Pillow](https://python-pillow.org/), [Flask](https://flask.palletsprojects.com/), and [Liberation Fonts](https://github.com/liberationfonts/liberation-fonts):** Stream muxing, NV12 color/OSD rendering, HTTP control API, and crisp bitmap font rendering.
 - **[Home Assistant](https://www.home-assistant.io/) & [UniFi Protect](https://ui.com/):** Local control plane, sun-driven Day/Night automation, and NVR recording.

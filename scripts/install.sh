@@ -57,6 +57,12 @@ REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 MEDIAMTX_VER="v1.22.1"
 MEDIAMTX_SHA256="8e87db9faa4f875a1edbae708cfc817ded30ea24a0a249a7f30ae46015d53bf7"
 MEDIAMTX_URL="https://github.com/bluenviron/mediamtx/releases/download/${MEDIAMTX_VER}/mediamtx_${MEDIAMTX_VER}_linux_arm64.tar.gz"
+LPR_MODEL_URL="https://github.com/ankandrew/cnn-ocr-lp/releases/download/arg-plates/cct_xs_relu_v1_global.onnx"
+LPR_MODEL_SHA256="2be4fe83fff96088e674545e488e929b4314c773c062d477a1072d2676a1d054"
+ORT_WHL_URL="https://files.pythonhosted.org/packages/59/08/8fd20460342de561b8964731e015a847efcee45c13d18e812bb337471e69/onnxruntime-1.10.0-cp38-cp38-manylinux_2_17_aarch64.manylinux2014_aarch64.whl"
+ORT_WHL_SHA256="618c84c6bff73fd6dd6fcf304eb24a804df6c11f512ddead4cc73074b60012b8"
+FB_WHL_URL="https://files.pythonhosted.org/packages/3d/d0/26033c70d642fbc1e35d3619cf3210986fb953c173b1226709f75056c149/flatbuffers-2.0-py2.py3-none-any.whl"
+FB_WHL_SHA256="3751954f0604580d3219ae49a85fafec9d85eec599c0b96226e1bc0b48e57474"
 SSH_TARGET="${BEE_USER}@${BEE_HOST}"
 
 echo "==> Installing bee-onvif-dashcam to ${SSH_TARGET}..."
@@ -85,6 +91,24 @@ scp -q \
   "${REPO_DIR}/bee/mediamtx.yml" \
   "${MEDIAMTX_BIN}" \
   "${SSH_TARGET}:/data/bee-onvif/"
+
+if [[ "${PROFILE}" == "protect" ]]; then
+  echo "==> Downloading & verifying neural LPR OCR model + ARM64 onnxruntime..."
+  curl -fsSL "${LPR_MODEL_URL}" -o "${TMP_DIR}/lpr_ocr.onnx"
+  echo "${LPR_MODEL_SHA256}  ${TMP_DIR}/lpr_ocr.onnx" | sha256sum -c -
+  curl -fsSL "${ORT_WHL_URL}" -o "${TMP_DIR}/ort.whl"
+  echo "${ORT_WHL_SHA256}  ${TMP_DIR}/ort.whl" | sha256sum -c -
+  curl -fsSL "${FB_WHL_URL}" -o "${TMP_DIR}/fb.whl"
+  echo "${FB_WHL_SHA256}  ${TMP_DIR}/fb.whl" | sha256sum -c -
+  mkdir -p "${TMP_DIR}/vendor"
+  python3 -c 'import sys, zipfile; [zipfile.ZipFile(w).extractall(sys.argv[1]) for w in sys.argv[2:]]' \
+    "${TMP_DIR}/vendor" "${TMP_DIR}/ort.whl" "${TMP_DIR}/fb.whl"
+  rm -rf "${TMP_DIR}"/vendor/*.dist-info "${TMP_DIR}"/vendor/*.data
+  COPYFILE_DISABLE=1 tar -czf "${TMP_DIR}/vendor.tar.gz" -C "${TMP_DIR}" vendor
+  echo "==> Deploying LPR OCR model & vendored runtime..."
+  scp -q "${TMP_DIR}/lpr_ocr.onnx" "${TMP_DIR}/vendor.tar.gz" "${SSH_TARGET}:/data/bee-onvif/"
+  ssh "${SSH_TARGET}" "rm -rf /data/bee-onvif/vendor && tar -xzf /data/bee-onvif/vendor.tar.gz -C /data/bee-onvif/ && rm -f /data/bee-onvif/vendor.tar.gz && chown -R root:root /data/bee-onvif/vendor && chmod -R go-w /data/bee-onvif/vendor && chmod 0644 /data/bee-onvif/lpr_ocr.onnx"
+fi
 
 scp -q \
   "${REPO_DIR}/bee/systemd/bee-mediamtx.service" \
@@ -125,6 +149,7 @@ if \"${PROFILE}\" == \"protect\":
         \"video_quality\": \"high\",
         \"aiport_enabled\": True,
         \"ai_enabled\": True,
+        \"lpr_ocr_enabled\": True,
         \"imu_trigger_enabled\": False,
     })
 else:
