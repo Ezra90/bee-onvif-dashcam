@@ -1,11 +1,14 @@
 ################################################################################
 # Bee ONVIF Dashcam · Optional Mushroom Card Dashboard Variant
 # Requires Mushroom custom cards from HACS (`custom:mushroom-template-card`).
+# 2-Tab Layout:
+#   - Tab 1 (`Protect Dashcam`): Primary UniFi Protect AI Port + 4K LPR + Video
+#   - Tab 2 (`ONVIF & OSD`): Generic ONVIF NVR, OSD overlay, GPS, Maps, and IMU
 ################################################################################
 
 title: Dashcam
 views:
-  - title: Dashcam
+  - title: Protect Dashcam
     path: overview
     icon: mdi:car-esp
     type: sections
@@ -17,23 +20,12 @@ views:
         cards:
           - type: markdown
             content: |
-              ## {{ states('input_text.bee_dashcam_label') | default('Front Dashcam', true) }} · Bee AI Dashcam
+              ## {{ states('input_text.bee_dashcam_label') | default('Front Dashcam', true) }} · Protect AI Dashcam
               **Mode:** {{ state_attr('sensor.bee_dashcam_telemetry', 'mode') | default('4k_pure') }} · **Protect AI Port:** {{ 'Connected' if is_state('binary_sensor.bee_dashcam_ai_port_connected', 'on') else 'Disconnected / ONVIF' }} (`{{ state_attr('sensor.bee_dashcam_ai_port_events', 'controller') | default('--') }}`)
-              **Sync:** {{ states('sensor.bee_dashcam_config_sync') }} (`{{ state_attr('sensor.bee_dashcam_config_sync', 'config_hash') | default('--') }}`) · **Last Plate:** {{ states('sensor.bee_dashcam_lpr_last_plate') }} ({{ state_attr('sensor.bee_dashcam_lpr_last_plate', 'reads') | default(0) }} reads)
+              **Sync:** {{ states('sensor.bee_dashcam_config_sync') }} (`{{ state_attr('sensor.bee_dashcam_config_sync', 'config_hash') | default('--') }}`) · **Last ACK:** {{ states('sensor.bee_dashcam_last_event') }}
 
       - type: grid
-        title: Stream Modes & Thermal Guide
-        column_span: 4
-        columns: 1
-        cards:
-          - type: markdown
-            content: |
-              **UniFi Protect AI Port (`4k_pure`):** Pure 4K24 hardware H.264 High (`VBR`, zero burned-in OSD) + on-VPU YOLO (`person`, `vehicle`, `face`, `licensePlate`) + on-demand 4K neural LPR OCR (`~72–73 °C` SoC with stock logger/Redis trimmed).
-              **Generic ONVIF NVR (`_osd` modes):** Standard ONVIF Profile S + RTSP + PullPoint IMU events with burned-in GPS/speed/street OSD (requires `hivemapper-data-logger` + `redis`).
-              **Thermal Guard (`90 °C`):** Passive DVFS starts at `80 °C`; `90 °C` steps `_pure` to zero-OSD `1080p_pure @ 15 fps` (`78 °C` recovery; `100 °C` critical).
-
-      - type: grid
-        title: Live Ignition & Stream KPIs
+        title: Live Stream, Thermal & AI KPIs
         column_span: 4
         columns: 4
         cards:
@@ -90,9 +82,9 @@ views:
               {% endif %}
             secondary: >-
               {% if is_state('binary_sensor.bee_dashcam_online', 'on') %}
-                Plate: {{ states('sensor.bee_dashcam_lpr_last_plate') }} · {{ states('sensor.bee_dashcam_ai_port_events') }} ev
+                Protect AI Port · {{ states('sensor.bee_dashcam_ai_port_events') }} ev
               {% else %}
-                VPU AI + LPR paused
+                VPU AI paused
               {% endif %}
             icon: mdi:brain
             icon_color: >-
@@ -102,45 +94,29 @@ views:
             layout: vertical
             tap_action:
               action: more-info
-              entity: sensor.bee_dashcam_lpr_last_plate
+              entity: sensor.bee_dashcam_ai_port_events
 
           - type: custom:mushroom-template-card
             primary: >-
-              {% set u = states('input_select.bee_dashcam_speed_unit') %}
-              {% if is_state('binary_sensor.bee_dashcam_online', 'on') and is_state_attr('sensor.bee_dashcam_telemetry', 'gnss_fix', true) %}
-                {% set kmh = states('sensor.bee_dashcam_speed') | float(0) %}
-                {{ ((kmh * 0.621371) | round(0) | int) if u == 'mph' else (kmh | int) }} {{ u }}
+              {% if is_state('binary_sensor.bee_dashcam_online', 'on') %}
+                {{ states('sensor.bee_dashcam_lpr_last_plate') }}
               {% else %}
-                -- {{ u }}
+                --
               {% endif %}
             secondary: >-
               {% if is_state('binary_sensor.bee_dashcam_online', 'on') %}
-                {{ states('sensor.bee_dashcam_wi_fi') }} ({{ state_attr('sensor.bee_dashcam_wi_fi', 'signal_dbm') | default('--') }} dBm) · {{ state_attr('sensor.bee_dashcam_telemetry', 'satellites_used') | default(0) }} sats
+                4K LPR · {{ state_attr('sensor.bee_dashcam_lpr_last_plate', 'reads') | default(0) }} reads
               {% else %}
-                GPS asleep while parked
+                4K LPR paused
               {% endif %}
-            icon: mdi:speedometer
+            icon: mdi:card-text-outline
             icon_color: >-
-              {% if is_state('binary_sensor.bee_dashcam_online', 'on') and is_state_attr('sensor.bee_dashcam_telemetry', 'gnss_fix', true) %}blue
+              {% if is_state('binary_sensor.bee_dashcam_online', 'on') and is_state_attr('sensor.bee_dashcam_lpr_last_plate', 'lpr_loaded', true) %}teal
               {% else %}grey{% endif %}
             layout: vertical
             tap_action:
               action: more-info
-              entity: sensor.bee_dashcam_speed
-
-          - type: custom:mushroom-template-card
-            primary: "{{ states('sensor.bee_dashcam_last_location') }}"
-            secondary: >-
-              {% set upd = state_attr('sensor.bee_dashcam_last_location', 'updated_at') %}
-              {{ 'Updated ' ~ upd if upd else 'Waiting for first GPS fix' }}
-            icon: mdi:map-marker-radius
-            icon_color: >-
-              {% if is_state('binary_sensor.bee_dashcam_online', 'on') and is_state_attr('sensor.bee_dashcam_telemetry', 'gnss_fix', true) %}green
-              {% else %}indigo{% endif %}
-            layout: vertical
-            tap_action:
-              action: more-info
-              entity: sensor.bee_dashcam_last_location
+              entity: sensor.bee_dashcam_lpr_last_plate
 
       - type: grid
         title: Snapshot Preview
@@ -152,17 +128,6 @@ views:
             name: Live Snapshot
             show_state: false
             show_name: true
-
-      - type: grid
-        title: Last Known / Parked Location
-        column_span: 2
-        columns: 1
-        cards:
-          - type: map
-            entities:
-              - entity: sensor.bee_dashcam_last_location
-            default_zoom: 16
-            aspect_ratio: "16:9"
 
       - type: grid
         title: UniFi Protect AI Port & 4K LPR
@@ -186,49 +151,20 @@ views:
                 name: Protect AI Port Connected
               - entity: sensor.bee_dashcam_ai_port_events
                 name: Protect AI Events Emitted
+              - type: attribute
+                entity: sensor.bee_dashcam_ai_port_events
+                attribute: active_sinks
+                name: Active FLV Sinks
               - entity: sensor.bee_dashcam_lpr_last_plate
                 name: Last Read Plate
               - type: attribute
                 entity: sensor.bee_dashcam_lpr_last_plate
                 attribute: reads
                 name: Total Plate Reads
-
-      - type: grid
-        title: OSD Overlay Controls
-        column_span: 2
-        columns: 1
-        cards:
-          - type: entities
-            show_header_toggle: false
-            entities:
-              - entity: input_text.bee_dashcam_label
-                name: Camera Label
-              - entity: input_boolean.bee_dashcam_osd_enabled
-                name: OSD Enabled
-              - entity: input_boolean.bee_dashcam_osd_datetime
-                name: Date / Time
-              - entity: input_boolean.bee_dashcam_osd_24h
-                name: 24-Hour Clock
-              - entity: input_boolean.bee_dashcam_osd_speed
-                name: Speed
-              - entity: input_boolean.bee_dashcam_osd_limit
-                name: Posted Limit
-              - entity: input_boolean.bee_dashcam_osd_street
-                name: Street & Suburb
-              - entity: input_boolean.bee_dashcam_osd_coords
-                name: Coordinates
-              - entity: input_boolean.bee_dashcam_osd_speed_alert
-                name: Speeding Highlight (>5 over)
-              - entity: input_select.bee_dashcam_osd_position
-                name: Position
-              - entity: input_select.bee_dashcam_osd_scale
-                name: Font Scale
-              - entity: input_select.bee_dashcam_osd_bg_style
-                name: Pill Style
-              - entity: input_select.bee_dashcam_speed_unit
-                name: Speed Unit
-              - entity: input_text.bee_dashcam_timezone
-                name: Timezone (IANA / UTC±)
+              - type: attribute
+                entity: sensor.bee_dashcam_lpr_last_plate
+                attribute: recent_plates
+                name: Recent Plates
 
       - type: grid
         title: Video & Exposure
@@ -252,14 +188,6 @@ views:
                 name: Exposure Comp (EV)
               - entity: input_boolean.bee_dashcam_thermal_guard
                 name: Thermal Auto-Throttle (90 °C)
-              - entity: input_boolean.bee_dashcam_onvif_events
-                name: ONVIF Motion Events
-              - entity: input_boolean.bee_dashcam_imu_trigger
-                name: IMU G-Force Trigger
-              - entity: input_number.bee_dashcam_imu_threshold_g
-                name: IMU Threshold (g)
-              - entity: input_number.bee_dashcam_event_hold_s
-                name: Event Hold (s)
 
       - type: grid
         title: Network, Wi-Fi Scanner & Fail-Safe Switcher
@@ -328,6 +256,145 @@ views:
                 name: RTSP Sub Stream
 
       - type: grid
+        title: Sync Verification & Device Actions
+        column_span: 2
+        columns: 1
+        cards:
+          - type: entities
+            show_header_toggle: false
+            entities:
+              - entity: sensor.bee_dashcam_config_sync
+                name: Sync Status
+              - type: attribute
+                entity: sensor.bee_dashcam_config_sync
+                attribute: config_hash
+                name: Active Config Checksum
+              - type: attribute
+                entity: sensor.bee_dashcam_config_sync
+                attribute: mismatched_fields
+                name: Out-of-Sync Fields
+              - entity: sensor.bee_dashcam_last_event
+                name: Last Bee Confirmation
+              - entity: binary_sensor.bee_dashcam_thermal_throttled
+                name: Thermal Throttle Active
+              - entity: sensor.bee_dashcam_disk_free
+                name: Storage Free (GB)
+              - entity: input_button.bee_dashcam_refresh_now
+                name: Refresh Status
+              - entity: input_button.bee_dashcam_sync_now
+                name: Force Sync to Bee
+              - entity: input_button.bee_dashcam_pull_from_bee
+                name: Pull Settings From Bee
+              - entity: input_button.bee_dashcam_restart_stream
+                name: Restart Video Stream
+              - entity: input_boolean.bee_dashcam_safety_unlock
+                name: Unlock Destructive Actions (60s)
+              - entity: input_button.bee_dashcam_reboot
+                name: Reboot Dashcam
+
+  - title: ONVIF & OSD
+    path: onvif-osd
+    icon: mdi:television-guide
+    type: sections
+    max_columns: 4
+    sections:
+      - type: grid
+        column_span: 4
+        columns: 1
+        cards:
+          - type: markdown
+            content: |
+              ## Generic ONVIF NVR & Burned-In OSD Controls
+              Use this tab when running `--profile onvif` (`1440p_osd`, `1080p_osd`, `720p_osd`) with `hivemapper-data-logger` + `redis` enabled for GNSS speed, road-limit lookup, and SPI IMU motion events.
+              **Thermal Guard (`90 °C`):** Passive DVFS starts at `80 °C`; `90 °C` steps `_pure` to zero-OSD `1080p_pure @ 15 fps` (or `720p_osd` for OSD modes) and recovers at `<= 78 °C` (`100 °C` critical).
+
+      - type: grid
+        title: GNSS Speed & Last Known Location
+        column_span: 2
+        columns: 2
+        cards:
+          - type: custom:mushroom-template-card
+            primary: >-
+              {% set u = states('input_select.bee_dashcam_speed_unit') %}
+              {% if is_state('binary_sensor.bee_dashcam_online', 'on') and is_state_attr('sensor.bee_dashcam_telemetry', 'gnss_fix', true) %}
+                {% set kmh = states('sensor.bee_dashcam_speed') | float(0) %}
+                {{ ((kmh * 0.621371) | round(0) | int) if u == 'mph' else (kmh | int) }} {{ u }}
+              {% else %}
+                -- {{ u }}
+              {% endif %}
+            secondary: >-
+              {% if is_state('binary_sensor.bee_dashcam_online', 'on') %}
+                {{ state_attr('sensor.bee_dashcam_telemetry', 'satellites_used') | default(0) }} sats
+              {% else %}
+                GPS asleep while parked
+              {% endif %}
+            icon: mdi:speedometer
+            icon_color: >-
+              {% if is_state('binary_sensor.bee_dashcam_online', 'on') and is_state_attr('sensor.bee_dashcam_telemetry', 'gnss_fix', true) %}blue
+              {% else %}grey{% endif %}
+            layout: vertical
+            tap_action:
+              action: more-info
+              entity: sensor.bee_dashcam_speed
+
+          - type: custom:mushroom-template-card
+            primary: "{{ states('sensor.bee_dashcam_last_location') }}"
+            secondary: >-
+              {% set upd = state_attr('sensor.bee_dashcam_last_location', 'updated_at') %}
+              {{ 'Updated ' ~ upd if upd else 'Waiting for first GPS fix' }}
+            icon: mdi:map-marker-radius
+            icon_color: >-
+              {% if is_state('binary_sensor.bee_dashcam_online', 'on') and is_state_attr('sensor.bee_dashcam_telemetry', 'gnss_fix', true) %}green
+              {% else %}indigo{% endif %}
+            layout: vertical
+            tap_action:
+              action: more-info
+              entity: sensor.bee_dashcam_last_location
+
+          - type: map
+            entities:
+              - entity: sensor.bee_dashcam_last_location
+            default_zoom: 16
+            aspect_ratio: "16:9"
+
+      - type: grid
+        title: OSD Overlay Controls
+        column_span: 2
+        columns: 1
+        cards:
+          - type: entities
+            show_header_toggle: false
+            entities:
+              - entity: input_text.bee_dashcam_label
+                name: Camera Label
+              - entity: input_boolean.bee_dashcam_osd_enabled
+                name: OSD Enabled
+              - entity: input_boolean.bee_dashcam_osd_datetime
+                name: Date / Time
+              - entity: input_boolean.bee_dashcam_osd_24h
+                name: 24-Hour Clock
+              - entity: input_boolean.bee_dashcam_osd_speed
+                name: Speed
+              - entity: input_boolean.bee_dashcam_osd_limit
+                name: Posted Limit
+              - entity: input_boolean.bee_dashcam_osd_street
+                name: Street & Suburb
+              - entity: input_boolean.bee_dashcam_osd_coords
+                name: Coordinates
+              - entity: input_boolean.bee_dashcam_osd_speed_alert
+                name: Speeding Highlight (>5 over)
+              - entity: input_select.bee_dashcam_osd_position
+                name: Position
+              - entity: input_select.bee_dashcam_osd_scale
+                name: Font Scale
+              - entity: input_select.bee_dashcam_osd_bg_style
+                name: Pill Style
+              - entity: input_select.bee_dashcam_speed_unit
+                name: Speed Unit
+              - entity: input_text.bee_dashcam_timezone
+                name: Timezone (IANA / UTC±)
+
+      - type: grid
         title: Offline Road & Speed Maps
         column_span: 2
         columns: 1
@@ -355,46 +422,26 @@ views:
                 name: Download & Build Now
 
       - type: grid
-        title: Sync Verification & Device Actions
-        column_span: 4
+        title: Generic ONVIF & IMU Motion Events
+        column_span: 2
         columns: 1
         cards:
           - type: entities
             show_header_toggle: false
             entities:
-              - entity: sensor.bee_dashcam_config_sync
-                name: Sync Status
-              - type: attribute
-                entity: sensor.bee_dashcam_config_sync
-                attribute: config_hash
-                name: Active Config Checksum
-              - type: attribute
-                entity: sensor.bee_dashcam_config_sync
-                attribute: mismatched_fields
-                name: Out-of-Sync Fields
-              - entity: sensor.bee_dashcam_last_event
-                name: Last Bee Confirmation
-              - entity: binary_sensor.bee_dashcam_thermal_throttled
-                name: Thermal Throttle Active
+              - entity: input_boolean.bee_dashcam_onvif_events
+                name: ONVIF Motion Events
+              - entity: input_boolean.bee_dashcam_imu_trigger
+                name: IMU G-Force Trigger
+              - entity: input_number.bee_dashcam_imu_threshold_g
+                name: IMU Threshold (g)
+              - entity: input_number.bee_dashcam_event_hold_s
+                name: Event Hold (s)
               - entity: binary_sensor.bee_dashcam_motion
                 name: ONVIF Motion Alarm
               - entity: sensor.bee_dashcam_imu_peak_g
                 name: IMU Peak G-Force
               - entity: sensor.bee_dashcam_onvif_events
                 name: Autonomous Events Sent
-              - entity: sensor.bee_dashcam_disk_free
-                name: Storage Free (GB)
               - entity: sensor.bee_dashcam_street
                 name: Live Street / Suburb
-              - entity: input_button.bee_dashcam_refresh_now
-                name: Refresh Status
-              - entity: input_button.bee_dashcam_sync_now
-                name: Force Sync to Bee
-              - entity: input_button.bee_dashcam_pull_from_bee
-                name: Pull Settings From Bee
-              - entity: input_button.bee_dashcam_restart_stream
-                name: Restart Video Stream
-              - entity: input_boolean.bee_dashcam_safety_unlock
-                name: Unlock Destructive Actions (60s)
-              - entity: input_button.bee_dashcam_reboot
-                name: Reboot Dashcam

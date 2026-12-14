@@ -272,6 +272,29 @@ class PlateVoteTracker:
                 return "", 0.0
             return str(st["locked_plate"]), float(st["locked_conf"])
 
+    def get_candidates(self, track_id: int, max_k: int = 3) -> List[Tuple[str, float]]:
+        """Return top-K ranked `(plate, mean_conf)` candidates for `track_id`."""
+        with self._lock:
+            st = self._states.get(int(track_id))
+            if not st:
+                return []
+            votes = st.get("votes") or {}
+            if votes:
+                ranked = sorted(
+                    votes.items(),
+                    key=lambda kv: (float(kv[1]["score"]), float(kv[1]["max_conf"])),
+                    reverse=True,
+                )
+                out: List[Tuple[str, float]] = []
+                for plate, info in ranked[: max(1, int(max_k))]:
+                    cnt = max(1, int(info.get("count", 1)))
+                    mean_c = round(float(info.get("score", 0.0)) / float(cnt), 4)
+                    out.append((str(plate), mean_c))
+                return out
+            if st.get("locked_plate"):
+                return [(str(st["locked_plate"]), float(st.get("locked_conf", 0.0)))]
+            return []
+
     def needs_read(self, track_id: int, now_ts: Optional[float] = None) -> bool:
         """Return False once the track's winning plate has `>= stop_after_reads` agreeing reads."""
         now_mono = time.monotonic() if now_ts is None else float(now_ts)

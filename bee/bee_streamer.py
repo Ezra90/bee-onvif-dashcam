@@ -186,6 +186,25 @@ class BeeStreamer:
         self._last_exp_check = 0.0
         self._last_latlon: Optional[Tuple[float, float]] = None
         self._auto_prof: Optional[str] = None
+        self._frame_lock = threading.Lock()
+        self._frame_ring: "deque[Tuple[float, Any, int, int]]" = deque(maxlen=6)
+
+    def get_synced_jpeg(self, target_mono: Optional[float] = None, quality: int = 86) -> Optional[bytes]:
+        """Encode the buffered 640x360 NV12 frame closest to `target_mono` as JPEG."""
+        try:
+            with self._frame_lock:
+                if not self._frame_ring:
+                    return None
+                if target_mono is None:
+                    _, arr, w, h = self._frame_ring[-1]
+                else:
+                    tgt = float(target_mono)
+                    _, arr, w, h = min(self._frame_ring, key=lambda item: abs(item[0] - tgt))
+            bgr = cv2.cvtColor(arr, cv2.COLOR_YUV2BGR_NV12)[:h, :w]
+            ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+            return enc.tobytes() if ok else None
+        except Exception:
+            return None
 
     def _check_auto_exposure(self, now_t: float) -> None:
         """Update Day/Night exposure autonomously from live GNSS coordinates + UTC."""
@@ -497,7 +516,7 @@ class BeeStreamer:
             xout_snap = pipeline.create(dai.node.XLinkOut)
             xout_snap.setStreamName("snap")
             try:
-                xout_snap.setFpsLimit(0.5)
+                xout_snap.setFpsLimit(5.0)
             except Exception:
                 pass
             xout_snap.input.setQueueSize(1)
@@ -717,14 +736,15 @@ class BeeStreamer:
                                 time.sleep(0.05)
                                 continue
                             now_t = time.monotonic()
-                            if now_t - last_snap < 3.0 or not snap_q.empty():
-                                continue
-                            last_snap = now_t
                             try:
                                 raw_data = pkt.getData()
                                 sw, sh = _detect_nv12_geometry(len(raw_data), 640, 360)
                                 arr = raw_data.reshape((sh * 3 // 2, sw)).copy()
-                                snap_q.put_nowait((arr, 640, 360))
+                                with self._frame_lock:
+                                    self._frame_ring.append((now_t, arr, 640, 360))
+                                if now_t - last_snap >= 2.0 and snap_q.empty():
+                                    last_snap = now_t
+                                    snap_q.put_nowait((arr, 640, 360))
                             except Exception:
                                 pass
 

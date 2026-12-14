@@ -1182,7 +1182,7 @@ class TestLprOcr(unittest.TestCase):
             self.assertEqual(st["lpr"]["reads"], 1)
             self.assertEqual(st["lpr"]["recent_plates"][0]["plate"], "Q123AB")
 
-            # Verify Protect leave payload + snapshot name + trackerIDAttrMap
+            # Verify Protect leave payload + snapshot name + namesTopK / topKCandidate
             srv = aiport_server.AiPortServer(
                 cs,
                 ai_engine=engine,
@@ -1194,9 +1194,84 @@ class TestLprOcr(unittest.TestCase):
             self.assertEqual(snaps[0]["smartDetectSnapshotName"], "Q123AB")
             self.assertEqual(attr_map[str(veh_tid)]["licensePlate"], "Q123AB")
             self.assertEqual(attr_map[str(veh_tid)]["matchedName"], "Q123AB")
+            self.assertEqual(attr_map[str(veh_tid)]["namesTopK"][0], "Q123AB")
+            self.assertEqual(attr_map[str(veh_tid)]["topKCandidate"][0]["name"], "Q123AB")
+            self.assertEqual(attr_map[str(veh_tid)]["objectType"], "vehicle")
+
             payload = aiport_server.build_smart_detect_payload("600000000001", "moving", active, 50000, 2000)
-            self.assertEqual(payload["descriptors"][0]["licensePlate"], "Q123AB")
             self.assertEqual(payload["descriptors"][0]["name"], "Q123AB")
+            self.assertIsNone(payload["descriptors"][0]["licensePlate"])
+
+    def test_protect_false_positive_filter_candidates_and_best_jpeg(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cs = config_store.ConfigStore(path=os.path.join(td, "config.json"))
+            voter = lpr_ocr.PlateVoteTracker()
+            voter.record_vote(5, "ABC123", 0.90, now_ts=1.0)
+            voter.record_vote(5, "ABC12Z", 0.65, now_ts=1.2)
+            cands = voter.get_candidates(5, max_k=3)
+            self.assertEqual([c[0] for c in cands], ["ABC123", "ABC12Z"])
+            self.assertEqual(aiport_server.plate_names_top_k(cands), ["ABC123", "0.900000", "ABC12Z", "0.650000"])
+            self.assertEqual(
+                aiport_server.plate_top_k_candidates(cands),
+                [{"name": "ABC123", "confidence": 0.9}, {"name": "ABC12Z", "confidence": 0.65}],
+            )
+
+            tracks = [
+                # Unread plate box (road stripe false positive) -> suppressed
+                {"track_id": 1, "protect_class": "licensePlate", "confidence": 0.85, "hits": 3, "bbox": [0.1, 0.2, 0.2, 0.3]},
+                # Tree face without enclosing person -> suppressed
+                {"track_id": 2, "protect_class": "face", "confidence": 0.78, "hits": 3, "bbox": [0.8, 0.1, 0.88, 0.2]},
+                # Enclosing person + valid face inside person -> both kept
+                {"track_id": 3, "protect_class": "person", "confidence": 0.86, "hits": 2, "bbox": [0.1, 0.1, 0.3, 0.6]},
+                {"track_id": 4, "protect_class": "face", "confidence": 0.75, "hits": 2, "bbox": [0.15, 0.12, 0.25, 0.24]},
+                # Low-conf face inside person (< 0.72) -> suppressed
+                {"track_id": 5, "protect_class": "face", "confidence": 0.55, "hits": 3, "bbox": [0.15, 0.12, 0.25, 0.24]},
+                # 1-hit flicker below 0.80 -> suppressed
+                {"track_id": 6, "protect_class": "vehicle", "confidence": 0.52, "hits": 1, "bbox": [0.4, 0.4, 0.6, 0.6]},
+                # Plated vehicle + duplicate standalone plate with same plate text -> only vehicle kept
+                {"track_id": 7, "protect_class": "vehicle", "confidence": 0.91, "hits": 2, "bbox": [0.3, 0.3, 0.8, 0.8], "plate_text": "XYZ999"},
+                {"track_id": 8, "protect_class": "licensePlate", "confidence": 0.88, "hits": 2, "bbox": [0.5, 0.6, 0.6, 0.68], "plate_text": "XYZ999"},
+                # Standalone plated track when no vehicle overlaps -> kept
+                {"track_id": 9, "protect_class": "licensePlate", "confidence": 0.84, "hits": 2, "bbox": [0.5, 0.6, 0.6, 0.68], "plate_text": "SOLO11"},
+            ]
+            kept = aiport_server.filter_protect_tracks(tracks, lpr_ocr_enabled=True, face_min_conf=0.72)
+            self.assertEqual([t["track_id"] for t in kept], [3, 4, 7, 9])
+
+            # Per-track _best_jpeg + plate-first ranking in _build_leave_snapshots
+            srv = aiport_server.AiPortServer(
+                cs,
+                state_path=os.path.join(td, "state.json"),
+                cert_path=os.path.join(td, "c.pem"),
+                key_path=os.path.join(td, "k.pem"),
+            )
+            snaps, full_fov_name, _, _ = srv._build_leave_snapshots(
+                [
+                    {
+                        "track_id": 20,
+                        "protect_class": "vehicle",
+                        "confidence": 0.92,
+                        "bbox": [0.2, 0.2, 0.5, 0.5],
+                        "best_wall_ms": 60000,
+                        "_best_jpeg": b"VEH_ONLY",
+                    },
+                    {
+                        "track_id": 21,
+                        "protect_class": "vehicle",
+                        "confidence": 0.85,
+                        "bbox": [0.3, 0.3, 0.6, 0.6],
+                        "plate_text": "PL888",
+                        "best_wall_ms": 61234,
+                        "_best_jpeg": b"PLATED_JPG",
+                    },
+                ],
+                wall_ms=70000,
+                stream_ms=3000,
+                best_jpeg=b"FALLBACK",
+            )
+            self.assertEqual(snaps[0]["trackerID"], 21)
+            self.assertEqual(snaps[0]["smartDetectSnapshotName"], "PL888")
+            self.assertEqual(full_fov_name, "smartdetectsnap_zone_fullfov_21_61234.jpg")
+            self.assertEqual(srv.snapshots.get(full_fov_name), b"PLATED_JPG")
 
 
 if __name__ == "__main__":

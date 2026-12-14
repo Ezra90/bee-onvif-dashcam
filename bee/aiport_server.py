@@ -72,7 +72,7 @@ from collections import OrderedDict
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from config_store import ConfigStore
 from aiport_flv import FlvStreamRelay
@@ -910,6 +910,85 @@ def filter_tracks_by_zones(
     return filtered
 
 
+def plate_names_top_k(candidates: Sequence[Tuple[str, float]]) -> List[str]:
+    """Build Protect ``namesTopK`` flat string list ``[plate1, "0.920000", ...]``."""
+    out: List[str] = []
+    for name, conf in candidates:
+        if not name:
+            continue
+        out.append(str(name))
+        out.append(f"{float(conf):.6f}")
+    return out
+
+
+def plate_top_k_candidates(candidates: Sequence[Tuple[str, float]]) -> List[Dict[str, Any]]:
+    """Build Protect ``topKCandidate`` list of ``{"name": ..., "confidence": ...}``."""
+    return [
+        {"name": str(name), "confidence": round(float(conf), 6)}
+        for name, conf in candidates
+        if name
+    ]
+
+
+def filter_protect_tracks(
+    tracks: List[Dict[str, Any]],
+    lpr_ocr_enabled: bool = True,
+    face_min_conf: float = 0.72,
+) -> List[Dict[str, Any]]:
+    """Suppress noisy foliage faces, unread plate rectangles, and duplicate plate events."""
+    person_boxes: List[Tuple[float, float, float, float]] = []
+    vehicle_plates: Set[str] = set()
+    for tr in tracks:
+        cls = str(tr.get("protect_class") or "")
+        box = tr.get("bbox") or []
+        if cls == "person" and len(box) >= 4:
+            person_boxes.append((float(box[0]), float(box[1]), float(box[2]), float(box[3])))
+        elif cls == "vehicle" and tr.get("plate_text"):
+            vehicle_plates.add(str(tr["plate_text"]))
+
+    kept: List[Dict[str, Any]] = []
+    for tr in tracks:
+        cls = str(tr.get("protect_class") or "")
+        raw_box = tr.get("bbox") or [0.0, 0.0, 0.0, 0.0]
+        if not cls or len(raw_box) < 4:
+            continue
+        x1, y1, x2, y2 = float(raw_box[0]), float(raw_box[1]), float(raw_box[2]), float(raw_box[3])
+        area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+        conf = float(tr.get("confidence", 0.0))
+        hits = int(tr.get("hits", 2))
+        plate = str(tr.get("plate_text") or "")
+
+        if area < 0.0012 and not plate:
+            continue
+        if hits < 2 and conf < 0.80 and not plate:
+            continue
+
+        if cls == "licensePlate":
+            # Never pollute Protect LPR with unreadable road stripes / signs.
+            if lpr_ocr_enabled and not plate:
+                continue
+            # Vehicle track already owns the LPR event & cropped thumbnail in Protect.
+            if plate and plate in vehicle_plates:
+                continue
+        elif cls == "face":
+            if conf < float(face_min_conf):
+                continue
+            cx = (x1 + x2) * 0.5
+            cy = (y1 + y2) * 0.5
+            in_person = False
+            for px1, py1, px2, py2 in person_boxes:
+                pw = max(0.01, px2 - px1)
+                ph = max(0.01, py2 - py1)
+                if (px1 - pw * 0.15) <= cx <= (px2 + pw * 0.15) and (py1 - ph * 0.15) <= cy <= (py2 + ph * 0.15):
+                    in_person = True
+                    break
+            if not in_person:
+                continue
+
+        kept.append(tr)
+    return kept
+
+
 class SnapshotRingBuffer:
     """Bounded thread-safe LRU/FIFO ring buffer for smart-detection snapshot JPEGs."""
 
@@ -1006,7 +1085,8 @@ def build_smart_detect_payload(
         obj_type = str(tr.get("protect_class") or "")
         if not obj_type:
             continue
-        raw_box = tr.get("bbox") or [0.0, 0.0, 0.0, 0.0]
+        raw_box = (tr.get("best_bbox") or tr.get("bbox")) if edge_type == "leave" else tr.get("bbox")
+        raw_box = raw_box or [0.0, 0.0, 0.0, 0.0]
         if len(raw_box) < 4:
             continue
         x1 = _clamp_1000(raw_box[0])
@@ -1018,7 +1098,8 @@ def build_smart_detect_payload(
         bw = max(1, x2 - x1)
         bh = max(1, y2 - y1)
 
-        conf_f = float(tr.get("confidence", 0.5))
+        conf_src = tr.get("best_confidence") if (edge_type == "leave" and tr.get("best_confidence") is not None) else tr.get("confidence", 0.5)
+        conf_f = float(conf_src)
         conf_int = max(1, min(99, int(round(conf_f * 100.0))))
         tr_zones = [int(z) for z in (tr.get("matched_zones") or [1])]
         for zid in tr_zones:
@@ -1049,7 +1130,7 @@ def build_smart_detect_payload(
             "firstShownTimeMs": first_seen_ms,
             "idleSinceTimeMs": 0,
             "intelligenceZones": [],
-            "licensePlate": str(plate_text) if plate_text else None,
+            "licensePlate": None,
             "lines": [],
             "loiterZones": [],
             "matchedId": None,
@@ -1156,6 +1237,7 @@ class AiPortServer:
         key_path: str = DEFAULT_KEY_PATH,
         discovery_port: int = DISCOVERY_PORT,
         snapshot_path: str = DEFAULT_SNAPSHOT_PATH,
+        get_snapshot_jpeg: Optional[Callable[[Optional[float]], Optional[bytes]]] = None,
     ) -> None:
         self.config_store = config_store
         self.ai_engine = ai_engine
@@ -1166,6 +1248,7 @@ class AiPortServer:
         self.key_path = key_path
         self.discovery_port = int(discovery_port)
         self.snapshot_path = snapshot_path
+        self._get_snapshot_jpeg = get_snapshot_jpeg
 
         self._started_at = time.monotonic()
         self._stop_evt = threading.Event()
@@ -1635,6 +1718,16 @@ class AiPortServer:
             return data if data else None
         except OSError:
             return None
+
+    def _capture_snapshot_bytes(self, target_mono: Optional[float] = None) -> Optional[bytes]:
+        if callable(self._get_snapshot_jpeg):
+            try:
+                raw = self._get_snapshot_jpeg(target_mono)
+                if raw:
+                    return raw
+            except Exception:
+                pass
+        return self._read_snapshot_bytes()
 
     def _http_status_payload(self) -> Dict[str, Any]:
         cfg = self.config_store.get()
@@ -2486,21 +2579,39 @@ class AiPortServer:
         stream_ms: int,
         best_jpeg: Optional[bytes],
     ) -> Tuple[List[Dict[str, Any]], str, Tuple[int, int], Dict[str, Dict[str, Any]]]:
-        frame_bytes = best_jpeg or self._read_snapshot_bytes()
-        if not frame_bytes or not tracks:
+        if not tracks:
             return [], "", (0, 0), {}
 
-        full_w, full_h = jpeg_size(frame_bytes)
-        top_tid = int(tracks[0].get("track_id", 1))
-        full_fov_name = f"smartdetectsnap_zone_fullfov_{top_tid}_{wall_ms}.jpg"
-        self.snapshots.put(full_fov_name, frame_bytes)
+        cls_order = {"face": 0, "person": 1, "vehicle": 2, "licensePlate": 3}
+        ranked = sorted(
+            tracks,
+            key=lambda tr: (
+                0 if tr.get("plate_text") else 1,
+                cls_order.get(str(tr.get("protect_class") or ""), 4),
+                -float(tr.get("best_confidence") or tr.get("confidence", 0.0)),
+            ),
+        )[:4]
+
+        fallback_bytes = best_jpeg or self._read_snapshot_bytes()
+        lead_bytes = ranked[0].get("_best_jpeg") or fallback_bytes
+        if not lead_bytes:
+            return [], "", (0, 0), {}
+
+        full_w, full_h = jpeg_size(lead_bytes)
+        top_tid = int(ranked[0].get("track_id", 1))
+        top_wall = int(ranked[0].get("best_wall_ms") or wall_ms)
+        full_fov_name = f"smartdetectsnap_zone_fullfov_{top_tid}_{top_wall}.jpg"
+        self.snapshots.put(full_fov_name, lead_bytes)
 
         snaps: List[Dict[str, Any]] = []
         attr_map: Dict[str, Dict[str, Any]] = {}
-        for tr in tracks[:4]:
+        for tr in ranked:
             obj_type = str(tr.get("protect_class") or "")
-            raw_box = tr.get("bbox") or [0.0, 0.0, 0.0, 0.0]
+            raw_box = tr.get("best_bbox") or tr.get("bbox") or [0.0, 0.0, 0.0, 0.0]
             if not obj_type or len(raw_box) < 4:
+                continue
+            tr_bytes = tr.get("_best_jpeg") or lead_bytes
+            if not tr_bytes:
                 continue
             x1 = _clamp_1000(raw_box[0])
             y1 = _clamp_1000(raw_box[1])
@@ -2511,17 +2622,20 @@ class AiPortServer:
             bw = max(1, x2 - x1)
             bh = max(1, y2 - y1)
             tid = int(tr.get("track_id", 1))
-            conf_int = max(1, min(99, int(round(float(tr.get("confidence", 0.5)) * 100.0))))
+            tr_wall = int(tr.get("best_wall_ms") or wall_ms)
+            tr_stream = int(tr.get("best_stream_ms") or stream_ms)
+            conf_f = float(tr.get("best_confidence") or tr.get("confidence", 0.5))
+            conf_int = max(1, min(99, int(round(conf_f * 100.0))))
             tr_zones = [int(z) for z in (tr.get("matched_zones") or [1])]
 
-            crop_bytes, cw, ch = crop_detection_jpeg(frame_bytes, raw_box)
-            fname = f"smartdetectsnap_zone_{tid}_{wall_ms}.jpg"
+            crop_bytes, cw, ch = crop_detection_jpeg(tr_bytes, raw_box)
+            fname = f"smartdetectsnap_zone_{tid}_{tr_wall}.jpg"
             self.snapshots.put(fname, crop_bytes)
 
             snap_entry: Dict[str, Any] = {
                 "trackerID": tid,
-                "clockBestWall": int(wall_ms),
-                "clockBestMonotonic": int(stream_ms),
+                "clockBestWall": tr_wall,
+                "clockBestMonotonic": tr_stream,
                 "smartDetectSnapshot": fname,
                 "smartDetectSnapshotType": obj_type,
                 "smartDetectSnapshotWidth": cw,
@@ -2541,8 +2655,15 @@ class AiPortServer:
                 "trackerId": tid,
             }
             if plate_text:
-                attr_entry["licensePlate"] = str(plate_text)
-                attr_entry["matchedName"] = str(plate_text)
+                plate_str = str(plate_text)
+                cands = list(
+                    tr.get("plate_candidates")
+                    or [(plate_str, float(tr.get("plate_confidence") or conf_f))]
+                )
+                attr_entry["licensePlate"] = plate_str
+                attr_entry["matchedName"] = plate_str
+                attr_entry["namesTopK"] = plate_names_top_k(cands)
+                attr_entry["topKCandidate"] = plate_top_k_candidates(cands)
             if obj_type == "vehicle":
                 attr_entry["vehicleType"] = {
                     "confidence": conf_int,
@@ -2551,6 +2672,30 @@ class AiPortServer:
             attr_map[str(tid)] = attr_entry
 
         return snaps, full_fov_name, (full_w, full_h), attr_map
+
+    def _emit_leave_event(
+        self,
+        dev_id: str,
+        leave_tracks: List[Dict[str, Any]],
+        wall_ms: int,
+        stream_ms: int,
+        best_jpeg: Optional[bytes],
+    ) -> bool:
+        snaps, full_fov_name, full_fov_size, attr_map = self._build_leave_snapshots(
+            leave_tracks, wall_ms, stream_ms, best_jpeg
+        )
+        payload = build_smart_detect_payload(
+            dev_id,
+            "leave",
+            leave_tracks,
+            wall_ms,
+            stream_ms,
+            snapshots=snaps,
+            full_fov_name=full_fov_name,
+            full_fov_size=full_fov_size,
+            attr_map=attr_map,
+        )
+        return self._send_ucp4("EventSmartDetect", payload)
 
     def _emitter_loop(self) -> None:
         while not self._stop_evt.is_set():
@@ -2572,6 +2717,7 @@ class AiPortServer:
                     for dev_id, cam in self._paired_cameras.items()
                 ]
 
+            lpr_ocr_on = bool(self.config_store.get().get("lpr_ocr_enabled", True))
             tracks = self.ai_engine.get_active_tracks()
             now_mono = time.monotonic()
             fallback_wall_ms = int(time.time() * 1000.0) + self._clock_offset_ms
@@ -2583,13 +2729,22 @@ class AiPortServer:
                 else:
                     wall_ms, stream_ms = fallback_wall_ms, fallback_stream_ms
                 type_matched = [t for t in tracks if str(t.get("protect_class") or "") in enabled_types]
-                matched = filter_tracks_by_zones(type_matched, cam_zones, cam_exclude_zones)
+                clean_tracks = filter_protect_tracks(type_matched, lpr_ocr_enabled=lpr_ocr_on)
+                matched = filter_tracks_by_zones(clean_tracks, cam_zones, cam_exclude_zones)
                 cur_ids = {int(t.get("track_id", 0)) for t in matched}
 
                 with self._lock:
                     st = self._emit_state.setdefault(
                         dev_id,
-                        {"active": False, "last_emit": 0.0, "empty_since": 0.0, "last_tracks": [], "best_jpeg": None},
+                        {
+                            "active": False,
+                            "started_mono": 0.0,
+                            "last_emit": 0.0,
+                            "empty_since": 0.0,
+                            "last_tracks": [],
+                            "event_tracks": {},
+                            "best_jpeg": None,
+                        },
                     )
                     was_active = bool(st["active"])
                     prev_ids = {int(t.get("track_id", 0)) for t in st["last_tracks"]}
@@ -2598,6 +2753,7 @@ class AiPortServer:
                         for t in st["last_tracks"]
                     }
                     last_emit = float(st["last_emit"])
+                    started_mono = float(st.get("started_mono") or 0.0)
 
                 cur_plates = {
                     int(t.get("track_id", 0)): str(t.get("plate_text") or "")
@@ -2605,28 +2761,112 @@ class AiPortServer:
                 }
 
                 if matched:
-                    if not was_active:
+                    with self._lock:
+                        ev_map: Dict[int, Dict[str, Any]] = st["event_tracks"]
+                        to_capture: List[Tuple[int, Dict[str, Any]]] = []
+                        for tr in matched:
+                            tid = int(tr.get("track_id", 0))
+                            prev_ev = ev_map.get(tid)
+                            tr_conf = float(tr.get("best_confidence") or tr.get("confidence", 0.0))
+                            tr_plate = str(tr.get("plate_text") or "")
+                            if prev_ev is None:
+                                copied = dict(tr)
+                                copied["best_wall_ms"] = wall_ms
+                                copied["best_stream_ms"] = stream_ms
+                                copied["last_seen_mono_ev"] = now_mono
+                                ev_map[tid] = copied
+                                to_capture.append((tid, copied))
+                            else:
+                                prev_ev["last_seen_mono_ev"] = now_mono
+                                prev_ev["matched_zones"] = tr.get("matched_zones", prev_ev.get("matched_zones"))
+                                prev_conf = float(prev_ev.get("best_confidence", 0.0))
+                                prev_plate = str(prev_ev.get("plate_text") or "")
+                                improved = tr_conf >= (prev_conf + 0.03)
+                                new_plate = bool(tr_plate and tr_plate != prev_plate)
+                                if improved or new_plate or not prev_ev.get("_best_jpeg"):
+                                    prev_ev["best_bbox"] = tr.get("best_bbox") or tr.get("bbox")
+                                    prev_ev["best_confidence"] = max(prev_conf, tr_conf)
+                                    prev_ev["best_wall_ms"] = wall_ms
+                                    prev_ev["best_stream_ms"] = stream_ms
+                                    if tr_plate:
+                                        prev_ev["plate_text"] = tr_plate
+                                        prev_ev["plate_confidence"] = tr.get("plate_confidence", tr_conf)
+                                        prev_ev["plate_candidates"] = tr.get("plate_candidates")
+                                    to_capture.append((tid, dict(tr)))
+                        while len(ev_map) > 24:
+                            victim_tid = min(
+                                ev_map.keys(),
+                                key=lambda k: (
+                                    1 if ev_map[k].get("plate_text") else 0,
+                                    float(ev_map[k].get("best_confidence", 0.0)),
+                                    float(ev_map[k].get("last_seen_mono_ev", 0.0)),
+                                ),
+                            )
+                            ev_map.pop(victim_tid, None)
+                        plate_departed = any(
+                            bool(etr.get("plate_text"))
+                            and tid not in cur_ids
+                            and (now_mono - float(etr.get("last_seen_mono_ev", now_mono))) >= 1.5
+                            for tid, etr in ev_map.items()
+                        )
+                        leave_snapshot_tracks = list(ev_map.values())
+                        best_jpeg_fallback = st.get("best_jpeg")
+
+                    for tid, cap_tr in to_capture:
+                        snap_bytes = self._capture_snapshot_bytes(cap_tr.get("best_mono"))
+                        if snap_bytes:
+                            with self._lock:
+                                target_ev = st["event_tracks"].get(tid)
+                                if target_ev is not None:
+                                    target_ev["_best_jpeg"] = snap_bytes
+                                if st.get("best_jpeg") is None or cap_tr.get("plate_text"):
+                                    st["best_jpeg"] = snap_bytes
+
+                    rollover_due = was_active and (
+                        (started_mono > 0.0 and (now_mono - started_mono) >= 20.0)
+                        or plate_departed
+                    )
+
+                    if rollover_due and leave_snapshot_tracks:
+                        if self._emit_leave_event(dev_id, leave_snapshot_tracks, wall_ms, stream_ms, best_jpeg_fallback):
+                            with self._lock:
+                                self._events_emitted += 1
+                                st["event_tracks"] = {
+                                    int(t.get("track_id", 0)): st["event_tracks"].get(
+                                        int(t.get("track_id", 0)),
+                                        dict(t, best_wall_ms=wall_ms, best_stream_ms=stream_ms, last_seen_mono_ev=now_mono),
+                                    )
+                                    for t in matched
+                                }
+                                st["best_jpeg"] = None
+                            enter_payload = build_smart_detect_payload(dev_id, "enter", matched, wall_ms, stream_ms)
+                            if self._send_ucp4("EventSmartDetect", enter_payload):
+                                with self._lock:
+                                    st["active"] = True
+                                    st["started_mono"] = now_mono
+                                    st["last_emit"] = now_mono
+                                    st["empty_since"] = 0.0
+                                    st["last_tracks"] = list(matched)
+                                    self._events_emitted += 1
+                    elif not was_active:
                         payload = build_smart_detect_payload(dev_id, "enter", matched, wall_ms, stream_ms)
                         if self._send_ucp4("EventSmartDetect", payload):
-                            snap_bytes = self._read_snapshot_bytes()
                             with self._lock:
                                 st["active"] = True
+                                st["started_mono"] = now_mono
                                 st["last_emit"] = now_mono
                                 st["empty_since"] = 0.0
                                 st["last_tracks"] = list(matched)
-                                if snap_bytes:
-                                    st["best_jpeg"] = snap_bytes
+                                if st.get("best_jpeg") is None:
+                                    st["best_jpeg"] = self._capture_snapshot_bytes(matched[0].get("best_mono"))
                                 self._events_emitted += 1
                     elif cur_ids != prev_ids or cur_plates != prev_plates or (now_mono - last_emit) >= 1.0:
                         payload = build_smart_detect_payload(dev_id, "moving", matched, wall_ms, stream_ms)
                         if self._send_ucp4("EventSmartDetect", payload):
-                            snap_bytes = self._read_snapshot_bytes()
                             with self._lock:
                                 st["last_emit"] = now_mono
                                 st["empty_since"] = 0.0
                                 st["last_tracks"] = list(matched)
-                                if snap_bytes:
-                                    st["best_jpeg"] = snap_bytes
                                 self._events_emitted += 1
                 elif was_active:
                     empty_since = float(st.get("empty_since") or 0.0)
@@ -2634,27 +2874,16 @@ class AiPortServer:
                         with self._lock:
                             st["empty_since"] = now_mono
                     elif (now_mono - empty_since) >= 2.0:
-                        last_tracks = list(st.get("last_tracks") or [])
-                        best_jpeg = st.get("best_jpeg")
-                        snaps, full_fov_name, full_fov_size, attr_map = self._build_leave_snapshots(
-                            last_tracks, wall_ms, stream_ms, best_jpeg
-                        )
-                        payload = build_smart_detect_payload(
-                            dev_id,
-                            "leave",
-                            last_tracks,
-                            wall_ms,
-                            stream_ms,
-                            snapshots=snaps,
-                            full_fov_name=full_fov_name,
-                            full_fov_size=full_fov_size,
-                            attr_map=attr_map,
-                        )
-                        if self._send_ucp4("EventSmartDetect", payload):
+                        with self._lock:
+                            leave_tracks = list(st["event_tracks"].values()) or list(st.get("last_tracks") or [])
+                            best_jpeg = st.get("best_jpeg")
+                        if self._emit_leave_event(dev_id, leave_tracks, wall_ms, stream_ms, best_jpeg):
                             with self._lock:
                                 st["active"] = False
+                                st["started_mono"] = 0.0
                                 st["empty_since"] = 0.0
                                 st["last_tracks"] = []
+                                st["event_tracks"] = {}
                                 st["best_jpeg"] = None
                                 st["last_emit"] = now_mono
                                 self._events_emitted += 1

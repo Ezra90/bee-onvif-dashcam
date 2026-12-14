@@ -88,6 +88,7 @@ def main() -> int:
         ai_engine=ai_engine,
         wifi_mgr=wifi_mgr,
         get_dims=streamer.get_dims,
+        get_snapshot_jpeg=streamer.get_synced_jpeg,
     )
     api = ApiServer(
         cfg_store,

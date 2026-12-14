@@ -231,6 +231,8 @@ class AiEngine:
         locked_plate, locked_conf = self._lpr_tracker.record_vote(
             track_id, plate_text, confidence, now_ts=now_ts
         )
+        cands = self._lpr_tracker.get_candidates(track_id) if locked_plate else []
+        mono_now = time.monotonic()
         with self._lock:
             if plate_text:
                 self._lpr_reads += 1
@@ -240,6 +242,8 @@ class AiEngine:
             if plate_tr is not None:
                 plate_tr["plate_text"] = locked_plate
                 plate_tr["plate_confidence"] = locked_conf
+                plate_tr["plate_candidates"] = list(cands)
+                plate_tr["best_mono"] = mono_now
                 px1, py1, px2, py2 = plate_tr["bbox"]
                 cx = (float(px1) + float(px2)) * 0.5
                 cy = (float(py1) + float(py2)) * 0.5
@@ -253,6 +257,8 @@ class AiEngine:
                         if locked_conf >= cur_conf or not veh.get("plate_text"):
                             veh["plate_text"] = locked_plate
                             veh["plate_confidence"] = locked_conf
+                            veh["plate_candidates"] = list(cands)
+                            veh["best_mono"] = mono_now
         return locked_plate, locked_conf
 
     def ingest(
@@ -344,11 +350,17 @@ class AiEngine:
                     tr["bbox"] = item["bbox"]
                     tr["last_seen"] = wall_now
                     tr["last_seen_mono"] = t_now
+                    tr["hits"] = int(tr.get("hits", 1)) + 1
+                    if item["confidence"] >= float(tr.get("best_confidence", 0.0)):
+                        tr["best_confidence"] = item["confidence"]
+                        tr["best_bbox"] = item["bbox"]
+                        tr["best_mono"] = t_now
                     matched_tids.add(best_tid)
                     locked_p, locked_c = self._lpr_tracker.get_locked(best_tid, now_ts=t_now)
                     if locked_p:
                         tr["plate_text"] = locked_p
                         tr["plate_confidence"] = locked_c
+                        tr["plate_candidates"] = self._lpr_tracker.get_candidates(best_tid)
                 else:
                     tid = self._next_track_id
                     self._next_track_id += 1
@@ -358,6 +370,10 @@ class AiEngine:
                         "raw_label": item["raw_label"],
                         "confidence": item["confidence"],
                         "bbox": item["bbox"],
+                        "hits": 1,
+                        "best_confidence": item["confidence"],
+                        "best_bbox": item["bbox"],
+                        "best_mono": t_now,
                         "first_seen": wall_now,
                         "last_seen": wall_now,
                         "last_seen_mono": t_now,
@@ -384,12 +400,20 @@ class AiEngine:
                 "raw_label": tr["raw_label"],
                 "confidence": tr["confidence"],
                 "bbox": list(tr["bbox"]),
+                "hits": int(tr.get("hits", 1)),
+                "best_confidence": float(tr.get("best_confidence", tr["confidence"])),
+                "best_bbox": list(tr.get("best_bbox") or tr["bbox"]),
+                "best_mono": float(tr.get("best_mono", tr["last_seen_mono"])),
                 "first_seen": tr["first_seen"],
                 "last_seen": tr["last_seen"],
             }
             if tr.get("plate_text"):
                 item["plate_text"] = str(tr["plate_text"])
                 item["plate_confidence"] = float(tr.get("plate_confidence", 0.0))
+                item["plate_candidates"] = list(
+                    tr.get("plate_candidates")
+                    or [(str(tr["plate_text"]), float(tr.get("plate_confidence", 0.0)))]
+                )
             out.append(item)
         return out
 
