@@ -20,22 +20,27 @@ This project replaces the stock cloud upload daemons with a lightweight local st
 
 ```mermaid
 flowchart LR
-  CAM["IMX412 + CAM_B/C FSYNC\n(DepthAI VPU)"] -->|NV12 Raw Frame| OSD["bee_osd.py\nUniFi Pill Overlay"]
-  GPS["hivemapper-data-logger\n(GNSS + SPI IMU via Redis)"] --> OSD
-  GPS --> EVT["event_engine.py\nG-Force Alarms & Solar AE"]
-  DB["Offline SQLite Grid\n(/data/bee-onvif/roads.db)"] --> OSD
-  OSD -->|XLink H.264 Enc + 640x360 Sub| MTX["MediaMTX\nRTSP TCP :8554 (/main, /sub)"]
-  EVT --> ONVIF
-  MTX --> ONVIF["ONVIF Profile S + PullPoint Events\n(:80 & :8080, /snapshot.jpg)"]
-  ONVIF --> NVR["UniFi Protect / Frigate / NVR\n(Local or WireGuard / Teleport VPN)"]
-  HA["Home Assistant (Optional)\n(bee_dashcam.yaml)"] -->|X-Bee-Token :8085| API["api_server.py\nConfig, Adoption Info, Wi-Fi, Maps"]
-  API --> OSD
+  CAM["IMX412 4K + CAM_B/C FSYNC\n(DepthAI VPU)"] -->|"4K24 H264 High + 640x360 Sub"| MTX["MediaMTX\nRTSP TCP :8554 (/main, /sub)"]
+  CAM -->|"5 Hz NV12 Ring"| RING["Synced Snapshot Ring\n(<2.1 MB RAM)"]
+  CAM -->|"VPU privacy.blob YOLO"| AI["ai_engine.py + lpr_ocr.py\n(4K Crop -> onnxruntime LPR)"]
+  AI -->|"EventSmartDetect + namesTopK"| AIPORT["aiport_server.py (0xa5f5)\nextendedFlv :7550 + UCP4 :7442"]
+  RING -->|"Best-Frame Crops"| AIPORT
+  MTX -->|"ffmpeg -c:v copy"| AIPORT
+  AIPORT -->|"Primary Flow"| PROTECT["UniFi Protect\nSmart Detections + Known Vehicles"]
+  GPS["hivemapper-data-logger\n(--profile onvif only)"] --> OSD["bee_osd.py + event_engine.py\n(/data/bee-onvif/roads.db)"]
+  OSD --> MTX
+  MTX --> ONVIF["onvif_server.py\n(:80 / :8080 + PullPoint)"]
+  HA["Home Assistant (Optional)\n(2-Tab Dashboard)"] -->|"X-Bee-Token :8085"| API["api_server.py\nConfig, Wi-Fi, LPR, Maps"]
 ```
 
 ---
 
 ## Features
 
+- **Native UniFi Protect AI Port X (`0xa5f5`) & On-Device VPU AI + 4K Neural LPR (`--profile protect`):**
+  - Runs Hivemapper's Myriad X YOLO (`privacy.blob`: `person`, `vehicle`, `face`, `license-plate`) at ~9–11 fps on-VPU, cropping candidate plate boxes directly from the full **4K `CAM_A`** stream into a 1-thread vendored ARM64 `onnxruntime` CPU OCR worker (`cct_xs_relu_v1_global.onnx`, 0% idle CPU).
+  - Emits Protect 7.4 `VehicleRecognizer` metadata (`namesTopK`, `topKCandidate`, `matchedName`, `smartDetectSnapshotName`, `descriptor.licensePlate = None`) with **20s driving event rollover** so moving vehicles and plates index live rather than waiting for empty frames.
+  - Captures cropped thumbnails from a **6-frame `5 Hz` NV12 RAM ring (~2.1 MB)** aligned to each track's peak frame timestamp, while `filter_protect_tracks` suppresses unreadable road-stripe `licensePlate` boxes, requires `face >= 0.72` inside a `person` box, deduplicates vehicle-owned plates, and gates on 2-hit confirmation.
 - **Local & Remote-VPN ONVIF Profile S + PullPoint Motion Events:** Dual-port ONVIF HTTP (`:80` + `:8080`), WS-Discovery (UDP `:3702`), WS-Security (`PasswordDigest` & `PasswordText`), HTTP Digest & Basic auth, plus MediaMTX RTSP TCP (`/main` + `/sub` 640×360). Works over routed cellular/WireGuard/UniFi Teleport VPN tunnels for remote NVR adoption.
 - **100% Standalone Zero-HA Operation:**
   - **Autonomous SPI IMU G-Force Events (`event_engine.py`):** Decodes `ImuData` protobuf frames from localhost Redis, learns any windshield mount angle adaptively, and emits standard ONVIF `MotionAlarm` & `CellMotionDetector/Motion` PullPoint notifications on braking/cornering/impact spikes (`>= 0.65g` configurable).
@@ -49,7 +54,8 @@ flowchart LR
   - **Live Wi-Fi Scanner & Fail-Safe Switcher:** Non-disruptive `wpa_cli` SSID scan in HA (flags `WPA2/WPA3!` transition APs), promotes the new SSID to primary (`priority=10`), demotes the active SSID to secondary (`priority=5`), clears the password field, and runs a **45-second connectivity watchdog** on the Bee with automatic rollback & HA confirmation notification.
   - **Config Checksum & Sync Verification:** Computes an 8-char SHA-256 `config_hash` on the Bee, echoes active config back to Home Assistant (`Synced ✓` / `Pending Sync (Parked)` / `Out of Sync` with mismatched field list), provides **Force Sync to Bee** / **Pull Settings From Bee**, and gates **Apply Wi-Fi** & **Reboot** behind a **60s auto-relocking Safety Guard**.
   - **Mount & Style Flexibility:** Live `rotate_180` camera flip for upside-down mounts and selectable **OSD Pill Style** (`translucent` / `solid` / `minimal`).
-  - **Embedded Reliability & Flash Protection:** Zero-copy NV12 OSD stamping, RAM-backed (`/dev/shm`) async JPEG snapshots (zero eMMC wear), automatic 7-day cleanup of legacy `/data/recording/` archives, 82 °C onboard thermal auto-throttle, 90s Wi-Fi recovery watchdog, and resumable Geofabrik download caching.
+  - **2-Tab Home Assistant Dashboard:** Cleanly splits **Protect Dashcam** (4K stream, thermals, VPU AI, AI Port events, 4K LPR reads, Wi-Fi, NVR adoption, device sync) from **ONVIF & OSD** (overlay toggles, GNSS speed/map, road DB updates, IMU/ONVIF events) across both zero-HACS (`dashcam-dashboard.yaml`) and Mushroom (`dashcam-dashboard-mushroom.yaml`) layouts.
+  - **Embedded Reliability & Flash Protection:** Zero-copy NV12 OSD stamping, RAM-backed (`/dev/shm`) async JPEG snapshots (zero eMMC wear), automatic 7-day cleanup of legacy `/data/recording/` archives, 90 °C onboard thermal auto-throttle, 90s Wi-Fi recovery watchdog, and resumable Geofabrik download caching.
   - Helper edits made while the vehicle is off auto-sync on the next ignition boot.
 
 ---
@@ -59,6 +65,7 @@ flowchart LR
 | Mode & Pipeline Profile | Resolution | Measured FPS | Bitrate | VPU AI FPS | CPU (`load1`) | Thermals | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`4k_pure` (`24 fps`, Protect Trim — Default)** | `3840×2160` + `640×360` sub | **`23.47` / `23.47 fps`** | **12.14 Mbps (`VBR`)** | **9.27 fps** | **3.11** | **72.7 °C** | Active daily driver: stops unused stock logger/Redis daemons (~53.5% CPU freed), smooth 4K24 H.264 High, healthy AI |
+| **`4k_pure` (`24 fps`, Parked Direct Sun Soak)** | `3840×2160` + `640×360` sub | **`23.98` / `23.98 fps`** | **12.99 Mbps (`VBR`)** | **10.47 fps** | **4.02** | **68.8–71.1 °C** | Parked cabin A/C off in direct sun (`mss 66.8`, `css 68.8`, `nce 66.2`, `soc 68.8 °C`); **0 restarts**, **`2.37 GB` / `3.6 GB` RAM free** |
 | **`4k_pure` (`20 fps`, Protect Trim)** | `3840×2160` + `640×360` sub | `19.93` / `19.93 fps` | 12.38 Mbps (`VBR`) | **10.92 fps** | 3.63 | **72.5 °C** | Extra AI headroom if driving in heavy urban traffic |
 | `4k_pure` (`20 fps`, Untrimmed Stock Logger/Redis) | `3840×2160` + `640×360` sub | `19.97` / `20.46 fps` | 12.53 Mbps (`VBR`) | 9.41 fps | 5.67–6.36 | 77.8–79.6 °C | Higher load/temp from `hivemapper-data-logger`, `RedisHandler`, and `redis-server` |
 | `4k_pure` (`15 fps`, `THE_400_P` FSYNC Cool Profile) | `3840×2160` + `640×360` sub | `15.0` / `15.0 fps` | 15.11 Mbps (`CBR`) | **11.9–13.6 fps** | 4.65 | **64.5 °C** | Lowest heat profile for extreme ambient temperatures |
@@ -84,7 +91,7 @@ Inspected directly from `/sys/class/thermal/thermal_zone0..3` (`mss`, `css`, `nc
 | **`90 °C` (Software Thermal Guard -> `1080p_pure`)** | Sustained `>= 90 °C` for 30s steps `_pure` modes to **`1080p_pure @ 15 fps` (`4000 kbps`)**, or `_osd` modes to `720p_osd @ 10 fps` | Keeps Protect stream pure VPU HW (never injects OSD) and drops heat rapidly; restores at `<= 78 °C` for 60s |
 | **`100 °C` (Hardware Critical)** | Kernel `trip_point_3/4` (`critical`) | Immediate SoC thermal safety shutdown (`10 °C` above software guard) |
 
-> *Benchmark methodology note:* Live vehicle benchmarks vary naturally with ambient windshield sun load (e.g., hot summer sun even with cabin A/C) and live traffic scene complexity (`VBR` bitrate and YOLO post-processing rise briefly in dense traffic). Always evaluate sustained temperature and `actual_fps` after a 5+ minute drive.
+> *Benchmark & architecture audit notes:* Live vehicle benchmarks vary naturally with ambient windshield sun load and live traffic scene complexity (`VBR` bitrate and YOLO post-processing rise briefly in dense traffic). Always evaluate sustained temperature and `actual_fps` after a 5+ minute drive. Keeping the `640×360` `/sub` channel costs only **~3% of one CPU core** (`~1.6%` RTSP ingest + `~1.2%` FLV relay) while preserving Protect's grid thumbnails and mobile cellular playback; keeping native `MediaMTX` + `ffmpeg -c:v copy` also avoids fragile in-Python FLV framing and Python GIL contention.
 
 > **Why `4k_osd` is Not Enabled:** Hardware inspection confirms Keem Bay exposes `/dev/video0..26` purely as ISP pipelines (no usable standalone V4L2 mem2mem H.264 encoder outside `depthai_gate`), DepthAI v2 has no hardware bitmap compositor node, mutating `frame.getData()` inside `dai.node.Script` crashes `depthai-device-kb` (`SIGSEGV`), and UniFi Protect ignores third-party RTSP/ONVIF metadata text overlays. Uncompressed 4K NV12 round-tripping across `depthai_gate` (~100–110 MB/s ceiling) measures **4.4 fps** — too low for driving — whereas `4k_pure` (Protect AI Port) and `1440p_osd` / `1080p_osd` / `720p_osd` (Generic ONVIF NVRs) give practical speed-vs-detail choices.
 
@@ -150,7 +157,8 @@ To run two Bees in the same Home Assistant instance, duplicate `bee_dashcam.yaml
 - **Linux 5.10 Wi-Fi WPA3 Bug (`ret=-14`):** The Bee's Linux 5.10 Wi-Fi driver frequently fails associating to `WPA2/WPA3 Transition` SSIDs (`nl80211: MLME command failed (assoc): ret=-14`). Configure your vehicle AP as **WPA2-Personal** (or keep a WPA2 SSID as backup). The built-in HA Wi-Fi updater automatically pins `key_mgmt=WPA-PSK` and `ieee80211w=0` and rolls back within 45s if association fails.
 - **IMX412 + Stereo OV9282 FSYNC Roles & Resolution:** The Bee has one **4K RGB Sony IMX412** (`CAM_A`, used for video and AI/LPR — ~3× more pixel density than the monos) and two **1280×800 OV9282 monochrome global-shutter** sensors (`CAM_B`/`CAM_C`). `ColorCamera` (`CAM_A`) streams `0 fps` unless both `MonoCamera` nodes are initialized with matching FPS and `stride-align=64` / `scanline-align=64`. Note that configuring `MonoCamera` to `THE_400_P` halves the FSYNC trigger rate (`setFps(30)` -> `15.0 fps` actual), whereas `THE_800_P` clocks sensors at the full requested `fps` (`20.0 fps` in `4k_pure`).
 - **Thermal Guard (`90 °C` / `78 °C` Recovery):** Keem Bay kernel zones (`mss`/`css`/`nce`/`soc`) begin passive DVFS at `80 °C` and critical shutdown at `100 °C`. When SoC temperature stays `>= 90 °C` for 30s, `_pure` modes step down to zero-OSD `1080p_pure @ 15 fps` (never injecting OSD into Protect feeds), while `_osd` modes step down to `720p_osd @ 10 fps`, automatically recovering at `<= 78 °C` for 60s.
-- **DepthAI `XLinkOut.setFpsLimit` Caveat:** Do not attach `setFpsLimit()` to an `XLinkOut` fed by an H.264 `VideoEncoder` — dropping post-encode packets breaks P-frame references and collapses effective sub-stream FPS (~2.5–3.5 fps). Only apply `setFpsLimit()` to uncompressed frame streams (such as the `0.5 Hz` NV12 `snap` output).
+- **DepthAI `XLinkOut.setFpsLimit` Caveat:** Do not attach `setFpsLimit()` to an `XLinkOut` fed by an H.264 `VideoEncoder` — dropping post-encode packets breaks P-frame references and collapses effective sub-stream FPS (~2.5–3.5 fps). Only apply `setFpsLimit(5.0)` to uncompressed frame streams (feeding the 6-frame ~2.1 MB synced NV12 thumbnail ring while writing `/dev/shm/bee_latest_snapshot.jpg` every 2s).
+- **`privacy.blob` Street-View High Recall:** Hivemapper's `privacy.blob` (`privacy_classes: [0, 2]`) optimizes for blurring high-recall Street-View imagery, which otherwise flags tree foliage as faces and bright road stripes/signage as plates. `aiport_server.py` (`filter_protect_tracks`) eliminates those false positives by requiring Stage-2 OCR confirmation on `licensePlate` events and requiring `face >= 0.72` inside an active `person` box.
 - **Read-Only Root Filesystem:** `/` uses Mender A/B `ro` mounts. Store persistent binaries, databases, and runtime config under `/data/bee-onvif/`; `/etc` uses a persistent overlay.
 - **Recovery AP:** Stock `hostapd` (`dashcam-<serial>` on `192.168.0.10`) remains active so you always have local SSH recovery if vehicle Wi-Fi is unavailable.
 - **Reverting to Stock:** Run `./scripts/uninstall.sh --host <ip>` to re-enable stock Hivemapper services.
