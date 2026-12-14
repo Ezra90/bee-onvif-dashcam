@@ -1231,11 +1231,17 @@ class TestLprOcr(unittest.TestCase):
                 # Plated vehicle + duplicate standalone plate with same plate text -> only vehicle kept
                 {"track_id": 7, "protect_class": "vehicle", "confidence": 0.91, "hits": 2, "bbox": [0.3, 0.3, 0.8, 0.8], "plate_text": "XYZ999"},
                 {"track_id": 8, "protect_class": "licensePlate", "confidence": 0.88, "hits": 2, "bbox": [0.5, 0.6, 0.6, 0.68], "plate_text": "XYZ999"},
-                # Standalone plated track when no vehicle overlaps -> kept
+                # Standalone plated track when no vehicle overlaps -> promoted to vehicle
                 {"track_id": 9, "protect_class": "licensePlate", "confidence": 0.84, "hits": 2, "bbox": [0.5, 0.6, 0.6, 0.68], "plate_text": "SOLO11"},
             ]
             kept = aiport_server.filter_protect_tracks(tracks, lpr_ocr_enabled=True, face_min_conf=0.72)
             self.assertEqual([t["track_id"] for t in kept], [3, 4, 7, 9])
+            solo = next(t for t in kept if t["track_id"] == 9)
+            self.assertEqual(solo["protect_class"], "vehicle")
+            self.assertEqual(solo["raw_label"], "car")
+            self.assertEqual(solo["plate_text"], "SOLO11")
+            self.assertGreaterEqual(solo["bbox"][2] - solo["bbox"][0], 0.27)
+            self.assertGreaterEqual(solo["bbox"][3] - solo["bbox"][1], 0.31)
 
             # Per-track _best_jpeg + plate-first ranking in _build_leave_snapshots
             srv = aiport_server.AiPortServer(
@@ -1244,6 +1250,14 @@ class TestLprOcr(unittest.TestCase):
                 cert_path=os.path.join(td, "c.pem"),
                 key_path=os.path.join(td, "k.pem"),
             )
+            snaps, _, _, attr_map = srv._build_leave_snapshots([solo], wall_ms=65000, stream_ms=2500, best_jpeg=b"SOLO_JPG")
+            self.assertEqual(snaps[0]["smartDetectSnapshotType"], "vehicle")
+            self.assertEqual(snaps[0]["smartDetectSnapshotName"], "SOLO11")
+            self.assertEqual(attr_map["9"]["objectType"], "vehicle")
+            self.assertEqual(attr_map["9"]["matchedName"], "SOLO11")
+            self.assertEqual(attr_map["9"]["namesTopK"][0], "SOLO11")
+            self.assertEqual(attr_map["9"]["vehicleType"]["val"], "car")
+
             snaps, full_fov_name, _, _ = srv._build_leave_snapshots(
                 [
                     {

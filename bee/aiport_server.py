@@ -930,12 +930,40 @@ def plate_top_k_candidates(candidates: Sequence[Tuple[str, float]]) -> List[Dict
     ]
 
 
+def expand_plate_to_vehicle_box(plate_box: Sequence[float]) -> List[float]:
+    """Expand a tight normalized plate bbox into a surrounding vehicle crop region."""
+    if len(plate_box) < 4:
+        return [0.2, 0.2, 0.8, 0.8]
+    x1 = max(0.0, min(1.0, float(plate_box[0])))
+    y1 = max(0.0, min(1.0, float(plate_box[1])))
+    x2 = max(0.0, min(1.0, float(plate_box[2])))
+    y2 = max(0.0, min(1.0, float(plate_box[3])))
+    if x2 < x1:
+        x1, x2 = x2, x1
+    if y2 < y1:
+        y1, y2 = y2, y1
+
+    pw = max(0.02, x2 - x1)
+    ph = max(0.015, y2 - y1)
+    cx = (x1 + x2) * 0.5
+    cy = (y1 + y2) * 0.5
+    vw = min(0.85, max(0.28, pw * 4.5))
+    vh = min(0.85, max(0.32, ph * 6.5))
+    # Plates typically sit on the lower bumper, so shift the box upward to frame the vehicle.
+    vcy = cy - vh * 0.18
+    vx1 = max(0.0, min(1.0 - vw, cx - vw * 0.5))
+    vy1 = max(0.0, min(1.0 - vh, vcy - vh * 0.5))
+    vx2 = min(1.0, vx1 + vw)
+    vy2 = min(1.0, vy1 + vh)
+    return [round(vx1, 4), round(vy1, 4), round(vx2, 4), round(vy2, 4)]
+
+
 def filter_protect_tracks(
     tracks: List[Dict[str, Any]],
     lpr_ocr_enabled: bool = True,
     face_min_conf: float = 0.72,
 ) -> List[Dict[str, Any]]:
-    """Suppress noisy foliage faces, unread plate rectangles, and duplicate plate events."""
+    """Suppress foliage/stripe false positives and promote standalone plates to vehicles."""
     person_boxes: List[Tuple[float, float, float, float]] = []
     vehicle_plates: Set[str] = set()
     for tr in tracks:
@@ -969,6 +997,19 @@ def filter_protect_tracks(
                 continue
             # Vehicle track already owns the LPR event & cropped thumbnail in Protect.
             if plate and plate in vehicle_plates:
+                continue
+            # Protect 7.4 VehicleRecognizer requires objectType="vehicle" to index
+            # matchedName / namesTopK into License Plates & Known Vehicles.
+            if plate:
+                promoted = dict(tr)
+                promoted["protect_class"] = "vehicle"
+                promoted["raw_label"] = "car"
+                promoted["bbox"] = expand_plate_to_vehicle_box(raw_box)
+                if tr.get("best_bbox"):
+                    promoted["best_bbox"] = expand_plate_to_vehicle_box(tr["best_bbox"])
+                else:
+                    promoted["best_bbox"] = list(promoted["bbox"])
+                kept.append(promoted)
                 continue
         elif cls == "face":
             if conf < float(face_min_conf):
