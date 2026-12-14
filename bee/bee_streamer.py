@@ -440,6 +440,8 @@ class BeeStreamer:
         orientation: str = "normal",
     ) -> None:
         osd_mode = mode.endswith("_osd")
+        with self._frame_lock:
+            self._frame_ring.clear()
         aligned_w = (w + 63) & ~63
         aligned_h = (h + 63) & ~63
         max_frame_bytes = aligned_w * aligned_h * 3 // 2
@@ -461,7 +463,7 @@ class BeeStreamer:
             vpool_fn(6)
         ppool_fn = getattr(cam, "setPreviewNumFramesPool", None)
         if callable(ppool_fn):
-            ppool_fn(6)
+            ppool_fn(10)
         cam.setInterleaved(False)
         cam.setPreviewSize(640, 360)
         cam.setPreviewType(dai.ImgFrame.Type.NV12)
@@ -515,10 +517,6 @@ class BeeStreamer:
             cam.video.link(enc_main.input)
             xout_snap = pipeline.create(dai.node.XLinkOut)
             xout_snap.setStreamName("snap")
-            try:
-                xout_snap.setFpsLimit(5.0)
-            except Exception:
-                pass
             xout_snap.input.setQueueSize(1)
             xout_snap.input.setBlocking(False)
             cam.preview.link(xout_snap.input)
@@ -729,24 +727,37 @@ class BeeStreamer:
                     q_snap = device.getOutputQueue(name="snap", maxSize=2, blocking=False)
 
                     def snap_reader() -> None:
+                        session_start_t = time.monotonic()
+                        last_ring = 0.0
                         last_snap = 0.0
+                        logged_err = False
                         while not session_stop.is_set() and not self._stop_evt.is_set() and not self._reload_evt.is_set():
                             pkt = q_snap.tryGet()
                             if pkt is None:
-                                time.sleep(0.05)
+                                time.sleep(0.03)
                                 continue
                             now_t = time.monotonic()
+                            if (now_t - session_start_t) < 1.5:
+                                continue
+                            need_ring = (now_t - last_ring) >= 0.20
+                            need_snap = (now_t - last_snap) >= 2.0 and snap_q.empty()
+                            if not need_ring and not need_snap:
+                                continue
                             try:
                                 raw_data = pkt.getData()
                                 sw, sh = _detect_nv12_geometry(len(raw_data), 640, 360)
                                 arr = raw_data.reshape((sh * 3 // 2, sw)).copy()
-                                with self._frame_lock:
-                                    self._frame_ring.append((now_t, arr, 640, 360))
-                                if now_t - last_snap >= 2.0 and snap_q.empty():
+                                if need_ring:
+                                    with self._frame_lock:
+                                        self._frame_ring.append((now_t, arr, 640, 360))
+                                    last_ring = now_t
+                                if need_snap:
                                     last_snap = now_t
                                     snap_q.put_nowait((arr, 640, 360))
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                if not logged_err:
+                                    logged_err = True
+                                    print(f"[streamer] snap_reader error: {exc}", flush=True)
 
                     t_s = threading.Thread(target=snap_reader, daemon=True)
                     t_s.start()
