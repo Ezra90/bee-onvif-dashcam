@@ -100,6 +100,9 @@ DEFAULTS: Dict[str, Any] = {
     "lpr_ocr_enabled": True,
     "lpr_model_path": "/data/bee-onvif/lpr_ocr.onnx",
     "lpr_shutter_limit_us": 4000,
+    "face_embed_enabled": True,
+    "face_model_path": "/data/bee-onvif/face_embed.onnx",
+    "face_det_model_path": "/data/bee-onvif/face_det.onnx",
     "aiport_enabled": True,
     "aiport_hostname": "Bee-AI-Port",
     "aiport_https_port": 443,
@@ -212,6 +215,7 @@ class ConfigStore:
             "imu_trigger_enabled",
             "ai_enabled",
             "lpr_ocr_enabled",
+            "face_embed_enabled",
             "aiport_enabled",
             "onvif_enable_port_80",
         ):
@@ -254,6 +258,16 @@ class ConfigStore:
             path = str(val).strip()[:256]
             if not path or ".." in path:
                 return "/data/bee-onvif/lpr_ocr.onnx"
+            return path
+        if key == "face_model_path":
+            path = str(val).strip()[:256]
+            if not path or ".." in path:
+                return "/data/bee-onvif/face_embed.onnx"
+            return path
+        if key == "face_det_model_path":
+            path = str(val).strip()[:256]
+            if not path or ".." in path:
+                return "/data/bee-onvif/face_det.onnx"
             return path
         if key == "mode":
             s = str(val).strip().lower()

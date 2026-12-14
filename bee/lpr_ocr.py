@@ -177,12 +177,16 @@ class PlateVoteTracker:
         single_read_conf: float = 0.85,
         stop_after_reads: int = 4,
         max_recent: int = 20,
+        miss_limit: int = 4,
+        miss_cooldown_s: float = 5.0,
     ) -> None:
         self.ttl_s = float(ttl_s)
         self.lock_min_reads = max(1, int(lock_min_reads))
         self.single_read_conf = float(single_read_conf)
         self.stop_after_reads = max(1, int(stop_after_reads))
         self.max_recent = max(1, int(max_recent))
+        self.miss_limit = max(1, int(miss_limit))
+        self.miss_cooldown_s = max(0.5, float(miss_cooldown_s))
 
         self._lock = threading.Lock()
         self._states: Dict[int, Dict[str, Any]] = {}
@@ -221,10 +225,13 @@ class PlateVoteTracker:
                     "votes": {},
                     "locked_plate": "",
                     "locked_conf": 0.0,
+                    "misses": 0,
+                    "last_miss_ts": 0.0,
                     "last_ts": now_mono,
                 },
             )
             st["last_ts"] = now_mono
+            st["misses"] = 0
             votes = st["votes"]
             entry = votes.setdefault(plate, {"score": 0.0, "count": 0, "max_conf": 0.0})
             entry["score"] += conf
@@ -295,13 +302,39 @@ class PlateVoteTracker:
                 return [(str(st["locked_plate"]), float(st.get("locked_conf", 0.0)))]
             return []
 
+    def record_miss(self, track_id: int, now_ts: Optional[float] = None) -> None:
+        """Record a failed OCR crop attempt so static signs back off temporarily."""
+        now_mono = time.monotonic() if now_ts is None else float(now_ts)
+        with self._lock:
+            self._prune_locked(now_mono)
+            st = self._states.setdefault(
+                int(track_id),
+                {
+                    "votes": {},
+                    "locked_plate": "",
+                    "locked_conf": 0.0,
+                    "misses": 0,
+                    "last_miss_ts": 0.0,
+                    "last_ts": now_mono,
+                },
+            )
+            st["last_ts"] = now_mono
+            st["misses"] = int(st.get("misses", 0)) + 1
+            st["last_miss_ts"] = now_mono
+
     def needs_read(self, track_id: int, now_ts: Optional[float] = None) -> bool:
-        """Return False once the track's winning plate has `>= stop_after_reads` agreeing reads."""
+        """Return False once the track is locked with enough reads or in miss cooldown."""
         now_mono = time.monotonic() if now_ts is None else float(now_ts)
         with self._lock:
             self._prune_locked(now_mono)
             st = self._states.get(int(track_id))
-            if not st or not st["locked_plate"]:
+            if not st:
+                return True
+            if not st["locked_plate"]:
+                misses = int(st.get("misses", 0))
+                last_miss = float(st.get("last_miss_ts", 0.0))
+                if misses >= self.miss_limit and (now_mono - last_miss) < self.miss_cooldown_s:
+                    return False
                 return True
             locked = str(st["locked_plate"])
             count = int((st["votes"].get(locked) or {}).get("count", 0))

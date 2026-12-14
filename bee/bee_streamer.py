@@ -38,6 +38,7 @@ from ai_engine import load_model_metadata
 from bee_osd import OsdEngine, stamp_nv12
 from config_store import ConfigStore
 from event_engine import compute_solar_elevation_deg, solar_exposure_profile
+from face_embed import FACE_CROP_SIZE, OnnxFaceEmbedder, pad_face_crop_rect
 from lpr_ocr import LPR_INPUT_H, LPR_INPUT_W, OnnxPlateRecognizer, pad_plate_crop_rect
 
 SNAPSHOT_PATH = "/dev/shm/bee_latest_snapshot.jpg" if os.path.isdir("/dev/shm") else "/tmp/bee_latest_snapshot.jpg"
@@ -581,23 +582,6 @@ class BeeStreamer:
         if lpr_enabled and os.path.isfile(lpr_model_path):
             lpr_rec = OnnxPlateRecognizer(lpr_model_path)
             if lpr_rec.loaded:
-                xin_lpr_cfg = pipeline.create(dai.node.XLinkIn)
-                xin_lpr_cfg.setStreamName("lpr_cfg")
-
-                manip_lpr = pipeline.create(dai.node.ImageManip)
-                manip_lpr.setWaitForConfigInput(True)
-                manip_lpr.setMaxOutputFrameSize(LPR_INPUT_W * LPR_INPUT_H * 3 + 4096)
-                manip_lpr.setNumFramesPool(2)
-                manip_lpr.inputImage.setQueueSize(1)
-                manip_lpr.inputImage.setBlocking(False)
-                manip_lpr.inputConfig.setQueueSize(4)
-                manip_lpr.inputConfig.setBlocking(False)
-                cam.video.link(manip_lpr.inputImage)
-                xin_lpr_cfg.out.link(manip_lpr.inputConfig)
-
-                xout_lpr_crop = pipeline.create(dai.node.XLinkOut)
-                xout_lpr_crop.setStreamName("lpr_crop")
-                manip_lpr.out.link(xout_lpr_crop.input)
                 lpr_active = True
                 self.ai_engine.mark_lpr_state(True, model_path=lpr_model_path)
             else:
@@ -605,6 +589,48 @@ class BeeStreamer:
         elif self.ai_engine is not None:
             lpr_reason = "" if not lpr_enabled else f"LPR model missing: {lpr_model_path}"
             self.ai_engine.mark_lpr_state(False, model_path=lpr_model_path, error=lpr_reason)
+
+        face_active = False
+        face_rec: Optional[OnnxFaceEmbedder] = None
+        face_enabled = ai_active and (not osd_mode) and bool(cfg_now.get("face_embed_enabled", True))
+        face_model_path = str(cfg_now.get("face_model_path", "/data/bee-onvif/face_embed.onnx"))
+        face_det_path = str(cfg_now.get("face_det_model_path", "/data/bee-onvif/face_det.onnx"))
+        if face_enabled and os.path.isfile(face_model_path):
+            face_rec = OnnxFaceEmbedder(face_model_path, det_model_path=face_det_path)
+            if face_rec.loaded:
+                face_active = True
+                self.ai_engine.mark_face_state(
+                    True,
+                    det_loaded=face_rec.det_loaded,
+                    model_path=face_model_path,
+                )
+            else:
+                self.ai_engine.mark_face_state(False, model_path=face_model_path, error=face_rec.error)
+        elif self.ai_engine is not None:
+            face_reason = "" if not face_enabled else f"face model missing: {face_model_path}"
+            self.ai_engine.mark_face_state(False, model_path=face_model_path, error=face_reason)
+
+        crop_active = lpr_active or face_active
+        if crop_active:
+            xin_lpr_cfg = pipeline.create(dai.node.XLinkIn)
+            xin_lpr_cfg.setStreamName("lpr_cfg")
+
+            manip_lpr = pipeline.create(dai.node.ImageManip)
+            manip_lpr.setWaitForConfigInput(True)
+            manip_lpr.setMaxOutputFrameSize(
+                max(LPR_INPUT_W * LPR_INPUT_H, FACE_CROP_SIZE * FACE_CROP_SIZE) * 3 + 16384
+            )
+            manip_lpr.setNumFramesPool(2)
+            manip_lpr.inputImage.setQueueSize(1)
+            manip_lpr.inputImage.setBlocking(False)
+            manip_lpr.inputConfig.setQueueSize(4)
+            manip_lpr.inputConfig.setBlocking(False)
+            cam.video.link(manip_lpr.inputImage)
+            xin_lpr_cfg.out.link(manip_lpr.inputConfig)
+
+            xout_lpr_crop = pipeline.create(dai.node.XLinkOut)
+            xout_lpr_crop.setStreamName("lpr_crop")
+            manip_lpr.out.link(xout_lpr_crop.input)
 
         main_pipe = _FfmpegRtspPipe(f"rtsp://127.0.0.1:{rtsp_port}/main", enc_fps)
         sub_pipe = _FfmpegRtspPipe(f"rtsp://127.0.0.1:{rtsp_port}/sub", sub_fps)
@@ -637,32 +663,70 @@ class BeeStreamer:
                 q_h264 = device.getOutputQueue(name="h264", maxSize=30, blocking=False)
                 q_sub = device.getOutputQueue(name="sub", maxSize=16, blocking=False)
                 q_ai = device.getOutputQueue(name="ai_det", maxSize=4, blocking=False) if ai_active else None
-                q_lpr_cfg = device.getInputQueue(name="lpr_cfg", maxSize=4, blocking=False) if lpr_active else None
-                q_lpr_crop = device.getOutputQueue(name="lpr_crop", maxSize=4, blocking=False) if lpr_active else None
+                q_lpr_cfg = device.getInputQueue(name="lpr_cfg", maxSize=4, blocking=False) if crop_active else None
+                q_lpr_crop = device.getOutputQueue(name="lpr_crop", maxSize=4, blocking=False) if crop_active else None
 
                 threads = [t_snap_bg]
-                lpr_q: "queue.Queue[Tuple[int, bytes]]" = queue.Queue(maxsize=2)
-                pending_lpr: "deque[Tuple[int, float]]" = deque(maxlen=8)
-                last_lpr_send = 0.0
-                if lpr_active and lpr_rec is not None and self.ai_engine is not None:
+                stage2_q: "queue.Queue[Tuple[str, int, bytes, float, Tuple[float, ...]]]" = queue.Queue(maxsize=3)
+                pending_crop: "deque[Tuple[str, int, float, float, Tuple[float, ...]]]" = deque(maxlen=8)
+                logged_rx_kinds = set()
+                last_crop_send = 0.0
+                if crop_active and self.ai_engine is not None:
                     ai_ref = self.ai_engine
 
-                    def lpr_worker() -> None:
+                    def stage2_worker() -> None:
                         while not session_stop.is_set() and not self._stop_evt.is_set() and not self._reload_evt.is_set():
                             try:
-                                tid_job, crop_raw = lpr_q.get(timeout=0.5)
+                                kind_job, tid_job, crop_raw, det_conf, bbox = stage2_q.get(timeout=0.5)
                             except queue.Empty:
                                 continue
                             try:
-                                plate, conf = lpr_rec.recognize_bgr_planar(crop_raw)
-                                if plate:
-                                    ai_ref.record_plate_read(tid_job, plate, conf)
+                                if kind_job == "lpr" and lpr_rec is not None:
+                                    plate, conf = lpr_rec.recognize_bgr_planar(crop_raw)
+                                    if plate:
+                                        locked_p, locked_c = ai_ref.record_plate_read(tid_job, plate, conf)
+                                        if locked_p:
+                                            print(
+                                                "[stage2] lpr tid=%s ok conf=%.2f" % (tid_job, float(locked_c)),
+                                                flush=True,
+                                            )
+                                    else:
+                                        ai_ref.record_plate_miss(tid_job)
+                                elif kind_job == "face" and face_rec is not None:
+                                    res = face_rec.embed_bgr_planar(
+                                        crop_raw,
+                                        crop_size=FACE_CROP_SIZE,
+                                        det_conf=det_conf,
+                                        bbox_norm=bbox,
+                                        frame_h=h,
+                                    )
+                                    if res is not None:
+                                        ai_ref.record_face_embed(
+                                            tid_job,
+                                            res["embed"],
+                                            int(res["quality"]),
+                                            float(res["blurness"]),
+                                            pose=res["pose"],
+                                        )
+                                        print(
+                                            "[stage2] face tid=%s ok scrfd=%.2f q=%s sharp=%s yaw=%.1f"
+                                            % (
+                                                tid_job,
+                                                float(res.get("scrfd_score", 0.0)),
+                                                res["quality"],
+                                                res.get("sharpness", 0.0),
+                                                float((res.get("pose") or {}).get("yaw", 0.0)),
+                                            ),
+                                            flush=True,
+                                        )
+                                    else:
+                                        ai_ref.record_face_miss(tid_job)
                             except Exception:
                                 pass
 
-                    t_lpr_bg = threading.Thread(target=lpr_worker, daemon=True)
-                    t_lpr_bg.start()
-                    threads.append(t_lpr_bg)
+                    t_stage2_bg = threading.Thread(target=stage2_worker, daemon=True)
+                    t_stage2_bg.start()
+                    threads.append(t_stage2_bg)
                 if osd_mode:
                     q_raw = device.getOutputQueue(name="raw", maxSize=2, blocking=False)
                     q_enc_in = device.getInputQueue(name="enc_in", maxSize=2, blocking=False)
@@ -799,24 +863,61 @@ class BeeStreamer:
                             latest_tracks = self.ai_engine.ingest(
                                 list(apkt.detections), src_w=640, src_h=360, nn_size=ai_nn_size
                             )
-                        now_lpr = time.monotonic()
-                        while pending_lpr and (now_lpr - pending_lpr[0][1]) > 1.5:
-                            pending_lpr.popleft()
+                        now_crop = time.monotonic()
+                        while pending_crop and (now_crop - pending_crop[0][2]) > 1.5:
+                            pending_crop.popleft()
                         if (
-                            lpr_active
+                            crop_active
                             and q_lpr_cfg is not None
                             and latest_tracks
-                            and (now_lpr - last_lpr_send) >= 0.30
-                            and len(pending_lpr) < 2
+                            and (now_crop - last_crop_send) >= 0.30
+                            and len(pending_crop) < 2
                         ):
-                            candidates = [
-                                t for t in latest_tracks
-                                if t.get("protect_class") == "licensePlate"
-                                and (float(t["bbox"][2]) - float(t["bbox"][0])) >= 0.015
-                                and self.ai_engine.needs_lpr_read(int(t["track_id"]), now_ts=now_lpr)
-                            ]
-                            if candidates:
-                                best = max(candidates, key=lambda x: float(x.get("confidence", 0.0)))
+                            face_candidates = []
+                            if face_active:
+                                for t in latest_tracks:
+                                    if t.get("protect_class") != "face":
+                                        continue
+                                    fb = t.get("bbox") or [0.0, 0.0, 0.0, 0.0]
+                                    if len(fb) < 4:
+                                        continue
+                                    fconf = float(t.get("confidence", 0.0))
+                                    fhits = int(t.get("hits", 1))
+                                    fw_n = max(0.0, float(fb[2]) - float(fb[0]))
+                                    fh_n = max(0.0, float(fb[3]) - float(fb[1]))
+                                    farea = fw_n * fh_n
+                                    faspect = (fw_n * 16.0) / max(1e-6, fh_n * 9.0)
+                                    if (
+                                        fconf >= 0.40
+                                        and fhits >= 2
+                                        and farea >= 0.0003
+                                        and 0.35 <= faspect <= 2.4
+                                        and self.ai_engine.needs_face_embed(int(t["track_id"]), now_ts=now_crop)
+                                    ):
+                                        face_candidates.append(t)
+                            lpr_candidates = (
+                                [
+                                    t for t in latest_tracks
+                                    if t.get("protect_class") == "licensePlate"
+                                    and (float(t["bbox"][2]) - float(t["bbox"][0])) >= 0.015
+                                    and self.ai_engine.needs_lpr_read(int(t["track_id"]), now_ts=now_crop)
+                                ]
+                                if (lpr_active and not face_candidates)
+                                else []
+                            )
+                            if face_candidates:
+                                best = max(face_candidates, key=lambda x: float(x.get("confidence", 0.0)))
+                                best_tid = int(best["track_id"])
+                                cx1, cy1, cx2, cy2 = pad_face_crop_rect(best["bbox"], frame_w=w, frame_h=h, pad=0.28)
+                                face_cfg = dai.ImageManipConfig()
+                                face_cfg.setCropRect(cx1, cy1, cx2, cy2)
+                                face_cfg.setResize(FACE_CROP_SIZE, FACE_CROP_SIZE)
+                                face_cfg.setFrameType(dai.ImgFrame.Type.BGR888p)
+                                q_lpr_cfg.send(face_cfg)
+                                pending_crop.append(("face", best_tid, now_crop, float(best.get("confidence", 0.0)), tuple(best["bbox"])))
+                                last_crop_send = now_crop
+                            elif lpr_candidates:
+                                best = max(lpr_candidates, key=lambda x: float(x.get("confidence", 0.0)))
                                 best_tid = int(best["track_id"])
                                 cx1, cy1, cx2, cy2 = pad_plate_crop_rect(best["bbox"])
                                 lpr_cfg = dai.ImageManipConfig()
@@ -824,21 +925,46 @@ class BeeStreamer:
                                 lpr_cfg.setResize(LPR_INPUT_W, LPR_INPUT_H)
                                 lpr_cfg.setFrameType(dai.ImgFrame.Type.BGR888p)
                                 q_lpr_cfg.send(lpr_cfg)
-                                pending_lpr.append((best_tid, now_lpr))
-                                last_lpr_send = now_lpr
+                                pending_crop.append(("lpr", best_tid, now_crop, float(best.get("confidence", 0.0)), tuple(best["bbox"])))
+                                last_crop_send = now_crop
 
-                    if lpr_active and q_lpr_crop is not None:
+                    if crop_active and q_lpr_crop is not None:
+                        lpr_bytes = 3 * LPR_INPUT_W * LPR_INPUT_H
+                        face_bytes = 3 * FACE_CROP_SIZE * FACE_CROP_SIZE
                         while True:
                             cpkt = q_lpr_crop.tryGet()
                             if cpkt is None:
                                 break
-                            if not pending_lpr:
+                            if not pending_crop:
                                 continue
-                            tid_done, _ = pending_lpr.popleft()
-                            try:
-                                lpr_q.put_nowait((tid_done, bytes(cpkt.getData())))
-                            except queue.Full:
-                                pass
+                            raw_crop = bytes(cpkt.getData())
+                            cw, ch = int(cpkt.getWidth()), int(cpkt.getHeight())
+                            pkt_kind = (
+                                "lpr"
+                                if (cw == LPR_INPUT_W and ch == LPR_INPUT_H)
+                                else ("face" if (cw == FACE_CROP_SIZE and ch == FACE_CROP_SIZE) else "")
+                            )
+                            matched_job = None
+                            while pending_crop:
+                                kind_done, tid_done, _, dconf_done, bbox_done = pending_crop.popleft()
+                                if pkt_kind and kind_done != pkt_kind:
+                                    continue
+                                needed = lpr_bytes if kind_done == "lpr" else face_bytes
+                                if len(raw_crop) >= needed:
+                                    matched_job = (kind_done, tid_done, raw_crop, dconf_done, bbox_done)
+                                    if kind_done not in logged_rx_kinds:
+                                        logged_rx_kinds.add(kind_done)
+                                        print(
+                                            "[stage2] rx_crop kind=%s w=%d h=%d bytes=%d"
+                                            % (kind_done, cw, ch, len(raw_crop)),
+                                            flush=True,
+                                        )
+                                    break
+                            if matched_job is not None:
+                                try:
+                                    stage2_q.put_nowait(matched_job)
+                                except queue.Full:
+                                    pass
 
                     now_t = time.monotonic()
                     self._check_auto_exposure(now_t)
@@ -875,5 +1001,6 @@ class BeeStreamer:
             if self.ai_engine is not None:
                 self.ai_engine.mark_pipeline_state(False)
                 self.ai_engine.mark_lpr_state(False)
+                self.ai_engine.mark_face_state(False)
             main_pipe.close()
             sub_pipe.close()

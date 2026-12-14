@@ -961,7 +961,8 @@ def expand_plate_to_vehicle_box(plate_box: Sequence[float]) -> List[float]:
 def filter_protect_tracks(
     tracks: List[Dict[str, Any]],
     lpr_ocr_enabled: bool = True,
-    face_min_conf: float = 0.72,
+    face_min_conf: float = 0.60,
+    face_embed_enabled: bool = False,
 ) -> List[Dict[str, Any]]:
     """Suppress foliage/stripe false positives and promote standalone plates to vehicles."""
     vehicle_plates: Set[str] = set()
@@ -980,10 +981,11 @@ def filter_protect_tracks(
         conf = float(tr.get("confidence", 0.0))
         hits = int(tr.get("hits", 2))
         plate = str(tr.get("plate_text") or "")
+        has_face_embed = cls == "face" and bool(tr.get("face_embed"))
 
-        if area < 0.0012 and not plate:
+        if area < 0.0012 and not plate and cls != "face":
             continue
-        if hits < 2 and conf < 0.80 and not plate:
+        if hits < 2 and conf < 0.80 and not plate and not has_face_embed:
             continue
 
         if cls == "licensePlate":
@@ -1007,9 +1009,15 @@ def filter_protect_tracks(
                 kept.append(promoted)
                 continue
         elif cls == "face":
-            # privacy.blob emits faces without person boxes; gate on confidence,
-            # consecutive hits, size, and 16:9 face aspect ratio instead.
-            if conf < float(face_min_conf) or hits < 3 or area < 0.0018:
+            if has_face_embed:
+                # Stage-2 SCRFD + ArcFace confirmed face: bypass raw YOLO area/conf cutoffs.
+                kept.append(tr)
+                continue
+            if face_embed_enabled:
+                # Wait for Stage-2 SCRFD verification so tree foliage false positives stay filtered.
+                continue
+            # Fallback when Stage-2 SCRFD verifier is unavailable.
+            if conf < float(face_min_conf) or hits < 3 or area < 0.0004:
                 continue
             bw_px = max(1e-6, (x2 - x1) * 16.0)
             bh_px = max(1e-6, (y2 - y1) * 9.0)
@@ -1055,6 +1063,96 @@ def jpeg_size(jpeg_bytes: bytes) -> Tuple[int, int]:
     except Exception:
         pass
     return 640, 360
+
+
+_VEHICLE_COLOR_NAMES: Tuple[str, ...] = (
+    "black",
+    "gray",
+    "white",
+    "red",
+    "orange",
+    "yellow",
+    "green",
+    "blue",
+    "purple",
+    "pink",
+    "brown",
+)
+_VEHICLE_BODY_BAND: Tuple[float, float, float, float] = (0.15, 0.30, 0.85, 0.78)
+
+
+def classify_vehicle_color(
+    jpeg_bytes: bytes,
+    bbox_norm: Sequence[float],
+) -> Optional[Tuple[str, int]]:
+    """Estimate dominant vehicle paint color from JPEG bytes inside `bbox_norm` (~2ms CPU)."""
+    if not jpeg_bytes or len(bbox_norm) < 4:
+        return None
+    try:
+        import numpy as np
+        from PIL import Image
+
+        if not callable(getattr(Image, "open", None)):
+            return None
+        with Image.open(io.BytesIO(jpeg_bytes)) as img:
+            rgb_img = img.convert("RGB")
+        iw, ih = rgb_img.size
+        if iw < 32 or ih < 32:
+            return None
+
+        x1 = max(0.0, min(1.0, float(bbox_norm[0])))
+        y1 = max(0.0, min(1.0, float(bbox_norm[1])))
+        x2 = max(0.0, min(1.0, float(bbox_norm[2])))
+        y2 = max(0.0, min(1.0, float(bbox_norm[3])))
+        if x2 < x1:
+            x1, x2 = x2, x1
+        if y2 < y1:
+            y1, y2 = y2, y1
+        bw = (x2 - x1) * iw
+        bh = (y2 - y1) * ih
+        if min(bw, bh) < 24.0 - 1e-6:
+            return None
+
+        bx1 = int(round(x1 * iw + _VEHICLE_BODY_BAND[0] * bw))
+        by1 = int(round(y1 * ih + _VEHICLE_BODY_BAND[1] * bh))
+        bx2 = int(round(x1 * iw + _VEHICLE_BODY_BAND[2] * bw))
+        by2 = int(round(y1 * ih + _VEHICLE_BODY_BAND[3] * bh))
+        if (bx2 - bx1) < 2 or (by2 - by1) < 2:
+            return None
+
+        size = (min(32, bx2 - bx1), min(32, by2 - by1))
+        patch = rgb_img.resize(size, Image.NEAREST, box=(bx1, by1, bx2, by2))
+        hsv = np.asarray(patch.convert("HSV"))
+        hue, sat, val = hsv.reshape(-1, 3).T
+        if hue.size == 0:
+            return None
+
+        labels = np.digitize(hue, [9, 32, 48, 128, 177, 224, 246]) + 3  # 3 == "red"
+        labels[hue >= 246] = 3
+        labels[(hue < 32) & (hue >= 4) & (val < 175)] = 10  # "brown"
+        labels[((hue >= 224) | (hue < 7)) & (val > 175) & (sat < 120)] = 9  # "pink"
+
+        neutral = sat <= 40
+        if bool(neutral.any()):
+            rgb_pts = np.asarray(patch, dtype=np.float32).reshape(-1, 3)[neutral] / 255.0
+            linear = np.where(rgb_pts <= 0.04045, rgb_pts / 12.92, ((rgb_pts + 0.055) / 1.055) ** 2.4)
+            lum = 0.2126 * linear[:, 0] + 0.7152 * linear[:, 1] + 0.0722 * linear[:, 2]
+            black_y = ((22.0 + 16.0) / 116.0) ** 3
+            white_y = ((81.0 + 16.0) / 116.0) ** 3
+            labels[neutral] = np.where(lum < black_y, 0, np.where(lum >= white_y, 2, 1))
+        labels[val <= 40] = 0
+
+        if float(neutral.mean()) > 0.95 and float(np.std(val)) > 43.0:
+            return None
+
+        counts = np.bincount(labels, minlength=len(_VEHICLE_COLOR_NAMES))
+        winner = int(counts.argmax())
+        share = float(counts[winner]) / float(labels.size)
+        if share < 0.56:
+            return None
+        return (_VEHICLE_COLOR_NAMES[winner], int(round(100.0 * share)))
+    except Exception:
+        return None
 
 
 def crop_detection_jpeg(
@@ -1143,9 +1241,12 @@ def build_smart_detect_payload(
         first_seen_ms = min(int(wall_ms), int(round(first_seen_s * 1000.0)))
         duration_ms = max(500, int(wall_ms) - first_seen_ms)
 
+        tid = int(tr.get("track_id", 1))
+        attr_entry = (attr_map or {}).get(str(tid)) or {}
+        color_attr = attr_entry.get("color") or tr.get("_vehicle_color_attr")
         attrs: Dict[str, Any] = {
-            "color": None,
-            "faceMask": None,
+            "color": color_attr,
+            "faceMask": {"confidence": conf_int, "val": "face"} if obj_type == "face" else None,
             "vehicleType": (
                 {"confidence": conf_int, "val": str(tr.get("raw_label") or "car")}
                 if obj_type == "vehicle"
@@ -1172,7 +1273,7 @@ def build_smart_detect_payload(
             "speed": None,
             "stationary": False,
             "timestamp": int(wall_ms),
-            "trackerID": int(tr.get("track_id", 1)),
+            "trackerID": tid,
             "zones": tr_zones,
         })
 
@@ -1955,6 +2056,7 @@ class AiPortServer:
             host, port = candidates[host_idx % len(candidates)]
 
             connected_at: Optional[float] = None
+            net_unreach = False
             try:
                 connected_at = self._connect_and_serve(host, port)
                 if self._stop_evt.is_set():
@@ -1963,11 +2065,12 @@ class AiPortServer:
             except Exception as exc:
                 if self._stop_evt.is_set():
                     return
+                net_unreach = isinstance(exc, OSError) and getattr(exc, "errno", None) in (101, 113)
                 err_msg = redact_url(f"{type(exc).__name__}: {exc}")
                 with self._lock:
                     self._last_error = err_msg
                 print(f"[aiport] WSS error ({host}:{port}): {err_msg}", flush=True)
-                if len(candidates) > 1:
+                if len(candidates) > 1 and not net_unreach:
                     host_idx = (host_idx + 1) % len(candidates)
             finally:
                 with self._lock:
@@ -1981,8 +2084,9 @@ class AiPortServer:
             if connected_at is not None and (time.monotonic() - connected_at) >= 30.0:
                 backoff = 2.0
                 host_idx = 0
-            self._wake_evt.wait(timeout=backoff)
-            backoff = min(60.0, backoff * 2.0)
+            wait_s = min(5.0, backoff) if net_unreach else backoff
+            self._wake_evt.wait(timeout=wait_s)
+            backoff = min(5.0, wait_s + 1.0) if net_unreach else min(60.0, backoff * 2.0)
 
     def _connect_and_serve(self, host: str, port: int) -> Optional[float]:
         with self._lock:
@@ -2634,7 +2738,7 @@ class AiPortServer:
         return sorted(
             tracks,
             key=lambda tr: (
-                0 if tr.get("plate_text") else 1,
+                0 if (tr.get("plate_text") or tr.get("face_embed")) else 1,
                 cls_order.get(str(tr.get("protect_class") or ""), 4),
                 -float(tr.get("best_confidence") or tr.get("confidence", 0.0)),
             ),
@@ -2732,6 +2836,19 @@ class AiPortServer:
                     "confidence": conf_int,
                     "val": str(tr.get("raw_label") or "car"),
                 }
+                color_res = classify_vehicle_color(tr_bytes, raw_box)
+                if color_res is not None:
+                    attr_entry["color"] = {"confidence": color_res[1], "val": color_res[0]}
+            elif obj_type == "face":
+                attr_entry["faceMask"] = {"confidence": conf_int, "val": "face"}
+                face_vec = tr.get("face_embed")
+                if isinstance(face_vec, list) and len(face_vec) == 512:
+                    attr_entry["faceEmbed"] = list(face_vec)
+                    attr_entry["blurness"] = float(tr.get("face_blurness", 25.0))
+                    attr_entry["facePose"] = dict(
+                        tr.get("face_pose") or {"yaw": 0.0, "pitch": 0.0, "roll": 0.0}
+                    )
+                    attr_entry["qualityScore"] = int(tr.get("face_quality", conf_int))
             attr_map[str(tid)] = attr_entry
 
         return snaps, full_fov_name, (full_w, full_h), attr_map
@@ -2762,9 +2879,11 @@ class AiPortServer:
         sent = self._send_ucp4("EventSmartDetect", payload)
         objs = sorted({str(d.get("objectType") or "") for d in payload.get("descriptors") or []})
         plated = sum(1 for d in payload.get("descriptors") or [] if d.get("name"))
+        face_emb = sum(1 for v in (attr_map or {}).values() if v.get("faceEmbed"))
+        colors = sum(1 for v in (attr_map or {}).values() if v.get("color"))
         zones = sorted((payload.get("zonesStatus") or {}).keys())
         print(
-            f"[aiport] EventSmartDetect leave cam={dev_id} objs={objs} plated={plated} snaps={len(snaps)} zones={zones} ok={sent}",
+            f"[aiport] EventSmartDetect leave cam={dev_id} objs={objs} plated={plated} face_emb={face_emb} colors={colors} snaps={len(snaps)} zones={zones} ok={sent}",
             flush=True,
         )
         return sent
@@ -2790,6 +2909,7 @@ class AiPortServer:
                 ]
 
             lpr_ocr_on = bool(self.config_store.get().get("lpr_ocr_enabled", True))
+            face_verifier_on = bool(getattr(self.ai_engine, "has_face_verifier", lambda: False)())
             tracks = self.ai_engine.get_active_tracks()
             now_mono = time.monotonic()
             fallback_wall_ms = int(time.time() * 1000.0) + self._clock_offset_ms
@@ -2801,7 +2921,11 @@ class AiPortServer:
                 else:
                     wall_ms, stream_ms = fallback_wall_ms, fallback_stream_ms
                 type_matched = [t for t in tracks if str(t.get("protect_class") or "") in enabled_types]
-                clean_tracks = filter_protect_tracks(type_matched, lpr_ocr_enabled=lpr_ocr_on)
+                clean_tracks = filter_protect_tracks(
+                    type_matched,
+                    lpr_ocr_enabled=lpr_ocr_on,
+                    face_embed_enabled=face_verifier_on,
+                )
                 matched = filter_tracks_by_zones(clean_tracks, cam_zones, cam_exclude_zones)
                 cur_ids = {int(t.get("track_id", 0)) for t in matched}
 
@@ -2841,6 +2965,7 @@ class AiPortServer:
                             prev_ev = ev_map.get(tid)
                             tr_conf = float(tr.get("best_confidence") or tr.get("confidence", 0.0))
                             tr_plate = str(tr.get("plate_text") or "")
+                            tr_face_q = int(tr.get("face_quality") or 0) if tr.get("face_embed") else 0
                             if prev_ev is None:
                                 copied = dict(tr)
                                 copied["best_wall_ms"] = wall_ms
@@ -2853,9 +2978,11 @@ class AiPortServer:
                                 prev_ev["matched_zones"] = tr.get("matched_zones", prev_ev.get("matched_zones"))
                                 prev_conf = float(prev_ev.get("best_confidence", 0.0))
                                 prev_plate = str(prev_ev.get("plate_text") or "")
+                                prev_face_q = int(prev_ev.get("face_quality") or 0) if prev_ev.get("face_embed") else 0
                                 improved = tr_conf >= (prev_conf + 0.03)
                                 new_plate = bool(tr_plate and tr_plate != prev_plate)
-                                if improved or new_plate or not prev_ev.get("_best_jpeg"):
+                                better_face = bool(tr.get("face_embed") and (not prev_ev.get("face_embed") or tr_face_q > prev_face_q))
+                                if improved or new_plate or better_face or not prev_ev.get("_best_jpeg"):
                                     prev_ev["best_bbox"] = tr.get("best_bbox") or tr.get("bbox")
                                     prev_ev["best_confidence"] = max(prev_conf, tr_conf)
                                     prev_ev["best_wall_ms"] = wall_ms
@@ -2864,12 +2991,17 @@ class AiPortServer:
                                         prev_ev["plate_text"] = tr_plate
                                         prev_ev["plate_confidence"] = tr.get("plate_confidence", tr_conf)
                                         prev_ev["plate_candidates"] = tr.get("plate_candidates")
+                                    if better_face:
+                                        prev_ev["face_embed"] = list(tr["face_embed"])
+                                        prev_ev["face_quality"] = tr_face_q
+                                        prev_ev["face_blurness"] = float(tr.get("face_blurness", 25.0))
+                                        prev_ev["face_pose"] = dict(tr.get("face_pose") or {"yaw": 0.0, "pitch": 0.0, "roll": 0.0})
                                     to_capture.append((tid, dict(tr)))
                         while len(ev_map) > 24:
                             victim_tid = min(
                                 ev_map.keys(),
                                 key=lambda k: (
-                                    1 if ev_map[k].get("plate_text") else 0,
+                                    1 if (ev_map[k].get("plate_text") or ev_map[k].get("face_embed")) else 0,
                                     float(ev_map[k].get("best_confidence", 0.0)),
                                     float(ev_map[k].get("last_seen_mono_ev", 0.0)),
                                 ),
@@ -2877,6 +3009,12 @@ class AiPortServer:
                             ev_map.pop(victim_tid, None)
                         plate_departed = any(
                             bool(etr.get("plate_text"))
+                            and tid not in cur_ids
+                            and (now_mono - float(etr.get("last_seen_mono_ev", now_mono))) >= 1.5
+                            for tid, etr in ev_map.items()
+                        )
+                        face_departed = any(
+                            bool(etr.get("face_embed"))
                             and tid not in cur_ids
                             and (now_mono - float(etr.get("last_seen_mono_ev", now_mono))) >= 1.5
                             for tid, etr in ev_map.items()
@@ -2891,12 +3029,13 @@ class AiPortServer:
                                 target_ev = st["event_tracks"].get(tid)
                                 if target_ev is not None:
                                     target_ev["_best_jpeg"] = snap_bytes
-                                if st.get("best_jpeg") is None or cap_tr.get("plate_text"):
+                                if st.get("best_jpeg") is None or cap_tr.get("plate_text") or cap_tr.get("face_embed"):
                                     st["best_jpeg"] = snap_bytes
 
                     rollover_due = was_active and (
                         (started_mono > 0.0 and (now_mono - started_mono) >= 20.0)
                         or plate_departed
+                        or face_departed
                     )
 
                     if rollover_due and leave_snapshot_tracks:

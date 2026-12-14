@@ -1,7 +1,7 @@
 [Unit]
 Description=Bee ONVIF Dashcam Streamer & HA API
 After=network-online.target depthai_gate.service hivemapper-data-logger.service bee-mediamtx.service
-Wants=bee-mediamtx.service depthai_gate.service hivemapper-data-logger.service
+Wants=bee-mediamtx.service depthai_gate.service
 
 [Service]
 Type=simple

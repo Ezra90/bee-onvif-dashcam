@@ -78,6 +78,8 @@ def _offline_payload(state_label: str = "Ignition Off") -> dict[str, Any]:
         "online": False,
         "streaming": False,
         "state_label": state_label,
+        "face_loaded": False,
+        "face_embeds": 0,
     }
 
 
@@ -126,6 +128,7 @@ def main() -> int:
     onvif = data.get("onvif") or {}
     ai = data.get("ai") or {}
     lpr = ai.get("lpr") or {}
+    face = ai.get("face") or {}
     recent_plates = lpr.get("recent_plates") or []
     top_plate = recent_plates[0] if recent_plates and isinstance(recent_plates[0], dict) else {}
     aiport = data.get("aiport") or {}
@@ -205,6 +208,8 @@ def main() -> int:
         "lpr_recent_plates": recent_plates,
         "lpr_last_plate": str(top_plate.get("plate") or ""),
         "lpr_last_plate_conf": top_plate.get("confidence", 0.0),
+        "face_loaded": bool(face.get("loaded", False)),
+        "face_embeds": int(face.get("embeds", 0) or 0),
         # UniFi Protect AI Port X telemetry
         "aiport_adopted": bool(aiport.get("adopted", False)),
         "aiport_connected": bool(aiport.get("connected", False)),

@@ -22,11 +22,11 @@ This project replaces the stock cloud upload daemons with a lightweight local st
 flowchart LR
   CAM["IMX412 4K + CAM_B/C FSYNC\n(DepthAI VPU)"] -->|"4K24 H264 High + 640x360 Sub"| MTX["MediaMTX\nRTSP TCP :8554 (/main, /sub)"]
   CAM -->|"5 Hz NV12 Ring"| RING["Synced Snapshot Ring\n(<2.1 MB RAM)"]
-  CAM -->|"VPU privacy.blob YOLO"| AI["ai_engine.py + lpr_ocr.py\n(4K Crop -> onnxruntime LPR)"]
-  AI -->|"EventSmartDetect + namesTopK"| AIPORT["aiport_server.py (0xa5f5)\nextendedFlv :7550 + UCP4 :7442"]
+  CAM -->|"VPU privacy.blob YOLO"| AI["ai_engine.py + lpr_ocr.py + face_embed.py\n(4K Crop -> onnxruntime LPR & ArcFace)"]
+  AI -->|"EventSmartDetect + namesTopK + faceEmbed + color"| AIPORT["aiport_server.py (0xa5f5)\nextendedFlv :7550 + UCP4 :7442"]
   RING -->|"Best-Frame Crops"| AIPORT
   MTX -->|"ffmpeg -c:v copy"| AIPORT
-  AIPORT -->|"Primary Flow"| PROTECT["UniFi Protect\nSmart Detections + Known Vehicles"]
+  AIPORT -->|"Primary Flow"| PROTECT["UniFi Protect\nKnown Vehicles, Known Faces & Colors"]
   GPS["hivemapper-data-logger\n(--profile onvif only)"] --> OSD["bee_osd.py + event_engine.py\n(/data/bee-onvif/roads.db)"]
   OSD --> MTX
   MTX --> ONVIF["onvif_server.py\n(:80 / :8080 + PullPoint)"]
@@ -37,10 +37,10 @@ flowchart LR
 
 ## Features
 
-- **Native UniFi Protect AI Port X (`0xa5f5`) & On-Device VPU AI + 4K Neural LPR (`--profile protect`):**
-  - Runs Hivemapper's Myriad X YOLO (`privacy.blob`: `person`, `vehicle`, `face`, `license-plate`) at ~9–11 fps on-VPU, cropping candidate plate boxes directly from the full **4K `CAM_A`** stream into a 1-thread vendored ARM64 `onnxruntime` CPU OCR worker (`cct_xs_relu_v1_global.onnx`, 0% idle CPU).
-  - Emits Protect 7.4 `VehicleRecognizer` metadata (`namesTopK`, `topKCandidate`, `matchedName`, `smartDetectSnapshotName`, `descriptor.licensePlate = None`) with **20s driving event rollover** so moving vehicles and plates index live rather than waiting for empty frames.
-  - Captures cropped thumbnails from a **6-frame `5 Hz` NV12 RAM ring (~2.1 MB)** aligned to each track's peak frame timestamp, while `filter_protect_tracks` suppresses unreadable road-stripe `licensePlate` boxes, promotes standalone OCR-locked plates into wide car+plate `vehicle` events (`VehicleRecognizer`), requires `face >= 0.72` + `hits >= 3` + face aspect ratio (`min_side=120 px` crop), deduplicates vehicle-owned plates, and gates on 2-hit confirmation.
+- **Native UniFi Protect AI Port X (`0xa5f5`) & On-Device VPU AI + 4K Neural LPR & Known Faces (`--profile protect`):**
+  - Runs Hivemapper's Myriad X YOLO (`privacy.blob`: `person`, `vehicle`, `face`, `license-plate`) at ~9–11 fps on-VPU, sharing a single zero-extra-node `CAM_A` 4K `ImageManip` cropper (prioritizing faces first and backing off stationary unreadable signs/foliage via miss cooldowns) into a 1-thread vendored ARM64 `onnxruntime` CPU worker (`cct_xs_relu_v1_global.onnx` for license plates + InsightFace `buffalo_sc` SCRFD `det_500m.onnx` ~47.5 ms verifier/5-point aligner + `w600k_mbf.onnx` ArcFace for 512-dim L2-normalized face embeddings, 0% idle CPU).
+  - Emits Protect 7.4 `VehicleRecognizer` metadata (`namesTopK`, `topKCandidate`, `matchedName`, `smartDetectSnapshotName`, `descriptor.licensePlate = None`), **vehicle paint color** (`attributes.color` via HSV/CIELAB sampling), and **Known Faces** metadata (`faceEmbed`, `faceMask`, `blurness`, real SCRFD `facePose`, `qualityScore`) with **20s driving event rollover** so moving vehicles, plates, and walk-by faces index live.
+  - Captures cropped thumbnails from a **6-frame `5 Hz` NV12 RAM ring (~2.1 MB)** aligned to each track's peak frame timestamp, while `filter_protect_tracks` suppresses unreadable road-stripe `licensePlate` boxes, promotes standalone OCR-locked plates into wide car+plate `vehicle` events (`VehicleRecognizer`), accepts Stage-2 SCRFD+ArcFace-verified faces down to small 4K dashcam sizes (`area >= 0.0003`, `conf >= 0.40`, `min_side=120 px` crop), filters blurry/non-face foliage via SCRFD + Laplacian variance, deduplicates vehicle-owned plates, and gates on 2-hit confirmation.
 - **Local & Remote-VPN ONVIF Profile S + PullPoint Motion Events:** Dual-port ONVIF HTTP (`:80` + `:8080`), WS-Discovery (UDP `:3702`), WS-Security (`PasswordDigest` & `PasswordText`), HTTP Digest & Basic auth, plus MediaMTX RTSP TCP (`/main` + `/sub` 640×360). Works over routed cellular/WireGuard/UniFi Teleport VPN tunnels for remote NVR adoption.
 - **100% Standalone Zero-HA Operation:**
   - **Autonomous SPI IMU G-Force Events (`event_engine.py`):** Decodes `ImuData` protobuf frames from localhost Redis, learns any windshield mount angle adaptively, and emits standard ONVIF `MotionAlarm` & `CellMotionDetector/Motion` PullPoint notifications on braking/cornering/impact spikes (`>= 0.65g` configurable).
@@ -109,7 +109,7 @@ chmod +x scripts/install.sh scripts/uninstall.sh
 ```
 
 `install.sh --profile protect` automatically:
-1. Downloads and SHA-256 verifies `mediamtx v1.22.1` (ARM64), the `cct_xs_relu_v1_global.onnx` neural license-plate OCR model, and vendored `onnxruntime 1.10.0` + `flatbuffers 2.0` wheels into `/data/bee-onvif/vendor/`.
+1. Downloads and SHA-256 verifies `mediamtx v1.22.1` (ARM64), the `cct_xs_relu_v1_global.onnx` neural LPR model, InsightFace `buffalo_sc` (`det_500m.onnx` SCRFD face verifier/aligner + `w600k_mbf.onnx` ArcFace face embedder — pretrained weights licensed for non-commercial personal/research use only), and vendored `onnxruntime 1.10.0` + `flatbuffers 2.0` wheels into `/data/bee-onvif/vendor/`.
 2. Backs up `/etc/wpa_supplicant.conf` to `/data/bee-onvif/backup/`.
 3. Disables stock cloud/OTA daemons (`map-ai`, `video-processor`, `beekeeper-plugin`, `odc-api`, `mender-client`, `hivemapper-folder-purger`, `mitmproxy`, `configurator`) plus unused telemetry units (`hivemapper-data-logger`, `redis-handler`, `redis`, `collectd`, `rm_vpu_daemon`, `cpu-mem-logger`, `ping`, `vnstat`) while keeping `depthai_gate` and `hostapd` (recovery AP) intact.
 4. Installs and starts `bee-mediamtx.service` and `bee-onvif.service`, setting `mode: 4k_pure`, `video_quality: high`, `aiport_enabled: true`, `ai_enabled: true`, and `lpr_ocr_enabled: true`.
@@ -172,7 +172,7 @@ This project builds on community discoveries, hardware documentation, and open-s
 - **[Hivemapper](https://github.com/Hivemapper) / Bee Maps Ecosystem:** Insights from `odc-api`, `bee-plugins`, and onboard DepthAI `ImageSelectorV2` pipeline parameters (`CAM_A`/`CAM_B`/`CAM_C` FSYNC and 64-byte alignment requirements).
 - **[Luxonis DepthAI](https://docs.luxonis.com/):** `OAK-SOM-Pro-S3` VPU runtime and hardware H.264 encoder pipeline.
 - **[bluenviron/mediamtx](https://github.com/bluenviron/mediamtx):** Lightweight zero-dependency RTSP server for ARM64.
-- **[ankandrew/fast-plate-ocr](https://github.com/ankandrew/fast-plate-ocr) & [ONNX Runtime](https://onnxruntime.ai/):** Global `cct_xs_relu_v1_global` plate OCR neural architecture and ARM64 CPU runtime powering on-device 4K crop plate reads.
+- **[ankandrew/fast-plate-ocr](https://github.com/ankandrew/fast-plate-ocr), [InsightFace (`buffalo_sc` / `w600k_mbf`)](https://github.com/deepinsight/insightface), & [ONNX Runtime](https://onnxruntime.ai/):** Global `cct_xs_relu_v1_global` plate OCR + MobileFaceNet ArcFace 512-dim Known Faces embeddings on vendored ARM64 CPU `onnxruntime` (note: InsightFace pretrained model weights are for non-commercial research/personal use).
 - **[OpenStreetMap](https://www.openstreetmap.org/copyright) Contributors (ODbL) & [Geofabrik](https://download.geofabrik.de/):** Free `.gpkg.zip` road, speed-limit (`maxspeed`), and place extracts powering offline geocoding.
 - **[FFmpeg](https://ffmpeg.org/), [OpenCV](https://opencv.org/), [Pillow](https://python-pillow.org/), [Flask](https://flask.palletsprojects.com/), and [Liberation Fonts](https://github.com/liberationfonts/liberation-fonts):** Stream muxing, NV12 color/OSD rendering, HTTP control API, and crisp bitmap font rendering.
 - **[Home Assistant](https://www.home-assistant.io/) & [UniFi Protect](https://ui.com/):** Local control plane, sun-driven Day/Night automation, and NVR recording.

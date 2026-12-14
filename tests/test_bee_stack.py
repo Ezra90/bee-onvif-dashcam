@@ -72,6 +72,7 @@ import bee_main  # noqa: E402
 import bee_osd  # noqa: E402
 import config_store  # noqa: E402
 import event_engine  # noqa: E402
+import face_embed  # noqa: E402
 import lpr_ocr  # noqa: E402
 import onvif_server  # noqa: E402
 import update_maps  # noqa: E402
@@ -348,7 +349,7 @@ class TestHaPoller(unittest.TestCase):
                 "wifi": {"ssid": "VanAP", "backup_ssid": "HomeAP", "ip": "192.0.2.10", "signal_dbm": -42, "reconnect_attempts": 2, "update_status": "idle", "update_message": "", "scan_results": [{"label": "VanAP  |  -42 dBm · 2.4G · WPA2"}], "scanned_at": 1796745001},
                 "events": {"motion_active": True, "seq": 3, "imu_available": True, "current_g": 0.12, "peak_g": 0.88, "event_count": 4, "last_event_reason": "imu_0.88g", "last_event_at": 1796745002, "onvif_subscribers": 1},
                 "onvif": {"user": "protect", "pass": "TestOnvifPass99", "ip": "192.0.2.10", "port": 8080, "port_80_enabled": True, "address": "192.0.2.10:8080", "rtsp_main": "rtsp://192.0.2.10:8554/main", "rtsp_sub": "rtsp://192.0.2.10:8554/sub"},
-                "ai": {"model_loaded": True, "ai_fps": 9.4, "total_detections": 12, "active_count": 1, "lpr": {"loaded": True, "reads": 4, "error": "", "recent_plates": [{"plate": "TEST123", "confidence": 0.92, "track_id": 2, "timestamp": 1796745005}]}},
+                "ai": {"model_loaded": True, "ai_fps": 9.4, "total_detections": 12, "active_count": 1, "lpr": {"loaded": True, "reads": 4, "error": "", "recent_plates": [{"plate": "TEST123", "confidence": 0.92, "track_id": 2, "timestamp": 1796745005}]}, "face": {"loaded": True, "embeds": 3, "error": ""}},
                 "aiport": {"adopted": True, "connected": True, "authenticated": True, "controller_host": "192.0.2.1:7442", "mac": "847848730001", "events_emitted": 15, "last_error": "", "paired_cameras": [{"device_id": "CAM1", "relay": {"active_sinks": ["video1", "video3"]}}]},
                 "map_update": {"status": "idle", "scope": "", "message": "", "latest_available": "", "update_available": False},
             }
@@ -448,6 +449,8 @@ class TestHaPoller(unittest.TestCase):
                 self.assertAlmostEqual(flat["ai_fps"], 9.4)
                 self.assertTrue(flat["lpr_loaded"])
                 self.assertEqual(flat["lpr_reads"], 4)
+                self.assertTrue(flat["face_loaded"])
+                self.assertEqual(flat["face_embeds"], 3)
                 self.assertEqual(flat["lpr_last_plate"], "TEST123")
                 self.assertAlmostEqual(flat["lpr_last_plate_conf"], 0.92)
                 self.assertTrue(flat["aiport_adopted"])
@@ -1288,6 +1291,196 @@ class TestLprOcr(unittest.TestCase):
             self.assertEqual(snaps[0]["smartDetectSnapshotName"], "PL888")
             self.assertEqual(full_fov_name, "smartdetectsnap_zone_fullfov_21_61234.jpg")
             self.assertEqual(srv.snapshots.get(full_fov_name), b"PLATED_JPG")
+
+    def test_face_embed_helpers_and_protect_schema(self) -> None:
+        # Pixel-square padding on 16:9 4K frame + edge clamping
+        rx1, ry1, rx2, ry2 = face_embed.pad_face_crop_rect([0.48, 0.45, 0.52, 0.55], frame_w=3840, frame_h=2160, pad=0.18)
+        px_w = (rx2 - rx1) * 3840.0
+        px_h = (ry2 - ry1) * 2160.0
+        self.assertAlmostEqual(px_w, px_h, delta=4.0)
+        ex1, ey1, ex2, ey2 = face_embed.pad_face_crop_rect([0.0, 0.0, 0.04, 0.08], frame_w=3840, frame_h=2160)
+        self.assertGreaterEqual(ex1, 0.0)
+        self.assertGreaterEqual(ey1, 0.0)
+        self.assertLessEqual(ex2, 1.0)
+        self.assertLessEqual(ey2, 1.0)
+
+        # L2 normalization and validation guards
+        raw_vec = [float(i + 1) for i in range(512)]
+        normed = face_embed.l2_normalize_embed(raw_vec)
+        self.assertIsNotNone(normed)
+        assert normed is not None
+        self.assertEqual(len(normed), 512)
+        self.assertAlmostEqual(math.sqrt(sum(v * v for v in normed)), 1.0, places=3)
+        self.assertIsNone(face_embed.l2_normalize_embed([1.0] * 128))
+        self.assertIsNone(face_embed.l2_normalize_embed([0.0] * 512))
+
+        self.assertAlmostEqual(face_embed.sharpness_to_blurness(144.0), 30.0, places=2)
+        self.assertEqual(face_embed.face_quality_score(0.90, 120.0, [0.4, 0.2, 0.5, 0.3], frame_h=2160), 100)
+
+        tracker = face_embed.FaceEmbedTracker(ttl_s=10.0, max_samples=3, stop_quality=78)
+        self.assertTrue(tracker.needs_embed(11, now_ts=1.0))
+        self.assertTrue(tracker.record_embed(11, normed, quality=62, blurness=28.0, now_ts=1.1))
+        self.assertTrue(tracker.needs_embed(11, now_ts=1.2))
+        # Lower quality should not overwrite best
+        self.assertFalse(tracker.record_embed(11, [round(1.0 / math.sqrt(512), 6)] * 512, quality=50, blurness=20.0, now_ts=1.3))
+        self.assertEqual(tracker.get_best(11, now_ts=1.4)["quality"], 62)
+        # Reaches stop_quality -> no longer needs further CPU samples
+        self.assertTrue(tracker.record_embed(11, normed, quality=82, blurness=35.0, now_ts=1.5))
+        self.assertFalse(tracker.needs_embed(11, now_ts=1.6))
+
+        with tempfile.TemporaryDirectory() as td:
+            cs = config_store.ConfigStore(path=os.path.join(td, "config.json"))
+            self.assertTrue(cs.get()["face_embed_enabled"])
+            self.assertEqual(cs.update({"face_model_path": "../escape"})["face_model_path"], "/data/bee-onvif/face_embed.onnx")
+            engine = ai_engine.AiEngine(cs)
+            engine.mark_pipeline_state(True, model_path="/data/zoo_v2/privacy.blob")
+            engine.mark_face_state(True, model_path="/data/bee-onvif/face_embed.onnx")
+
+            det_face = types.SimpleNamespace(label=0, confidence=0.88, xmin=0.4, ymin=0.2, xmax=0.5, ymax=0.35)
+            tracks = engine.ingest([det_face], now_ts=20.0, src_w=640, src_h=640, nn_size=640)
+            ftid = tracks[0]["track_id"]
+            self.assertTrue(engine.record_face_embed(ftid, normed, 85, 34.2, pose={"yaw": 1.0, "pitch": -2.0, "roll": 0.5}, now_ts=20.1))
+
+            active = engine.get_active_tracks(now_ts=20.2)
+            self.assertEqual(len(active[0]["face_embed"]), 512)
+            self.assertEqual(active[0]["face_quality"], 85)
+            self.assertTrue(engine.get_status(now_ts=20.2)["face"]["loaded"])
+            self.assertEqual(engine.get_status(now_ts=20.2)["face"]["embeds"], 1)
+
+            srv = aiport_server.AiPortServer(
+                cs,
+                ai_engine=engine,
+                state_path=os.path.join(td, "state.json"),
+                cert_path=os.path.join(td, "c.pem"),
+                key_path=os.path.join(td, "k.pem"),
+            )
+            snaps, _, _, attr_map = srv._build_leave_snapshots(active, wall_ms=80000, stream_ms=4000, best_jpeg=b"FACE_JPG")
+            self.assertEqual(snaps[0]["smartDetectSnapshotType"], "face")
+            fentry = attr_map[str(ftid)]
+            self.assertEqual(fentry["objectType"], "face")
+            self.assertEqual(len(fentry["faceEmbed"]), 512)
+            self.assertEqual(fentry["faceMask"]["val"], "face")
+            self.assertAlmostEqual(fentry["blurness"], 34.2)
+            self.assertEqual(fentry["qualityScore"], 85)
+            self.assertEqual(fentry["facePose"]["yaw"], 1.0)
+
+            payload = aiport_server.build_smart_detect_payload(
+                "600000000001", "leave", active, 80000, 4000, snapshots=snaps, attr_map=attr_map
+            )
+            self.assertEqual(payload["descriptors"][0]["attributes"]["faceMask"]["val"], "face")
+
+    def test_classify_vehicle_color_and_protect_attr_wiring(self) -> None:
+        import io
+        from PIL import Image
+
+        if not callable(getattr(Image, "new", None)):
+            self.skipTest("Pillow Image.new not available in stub environment")
+
+        def _make_jpeg(rgb: tuple, mode: str = "RGB") -> bytes:
+            im = Image.new(mode, (320, 180), rgb).convert("RGB")
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=95)
+            return buf.getvalue()
+
+        box = [0.2, 0.2, 0.8, 0.8]
+        red_res = aiport_server.classify_vehicle_color(_make_jpeg((220, 20, 20)), box)
+        blue_res = aiport_server.classify_vehicle_color(_make_jpeg((25, 65, 225)), box)
+        white_res = aiport_server.classify_vehicle_color(_make_jpeg((242, 242, 242)), box)
+        black_res = aiport_server.classify_vehicle_color(_make_jpeg((18, 18, 18)), box)
+        # Grayscale/IR high-contrast check: alternating vertical bands of dark/light grey
+        ir_im = Image.new("RGB", (320, 180), (40, 40, 40))
+        for x in range(160, 320):
+            for y in range(180):
+                ir_im.putpixel((x, y), (220, 220, 220))
+        ir_buf = io.BytesIO()
+        ir_im.save(ir_buf, format="JPEG", quality=95)
+        ir_res = aiport_server.classify_vehicle_color(ir_buf.getvalue(), box)
+
+        self.assertIsNotNone(red_res)
+        assert red_res is not None
+        self.assertEqual(red_res[0], "red")
+        self.assertIsNotNone(blue_res)
+        assert blue_res is not None
+        self.assertEqual(blue_res[0], "blue")
+        self.assertIsNotNone(white_res)
+        assert white_res is not None
+        self.assertEqual(white_res[0], "white")
+        self.assertIsNotNone(black_res)
+        assert black_res is not None
+        self.assertEqual(black_res[0], "black")
+        self.assertIsNone(ir_res)
+
+        with tempfile.TemporaryDirectory() as td:
+            cs = config_store.ConfigStore(path=os.path.join(td, "config.json"))
+            srv = aiport_server.AiPortServer(
+                cs,
+                state_path=os.path.join(td, "state.json"),
+                cert_path=os.path.join(td, "c.pem"),
+                key_path=os.path.join(td, "k.pem"),
+            )
+            red_jpg = _make_jpeg((215, 25, 25))
+            vtrack = [
+                {
+                    "track_id": 44,
+                    "protect_class": "vehicle",
+                    "raw_label": "car",
+                    "confidence": 0.91,
+                    "bbox": box,
+                    "best_wall_ms": 91000,
+                    "_best_jpeg": red_jpg,
+                }
+            ]
+            snaps, _, _, attr_map = srv._build_leave_snapshots(vtrack, wall_ms=91000, stream_ms=5000, best_jpeg=red_jpg)
+            self.assertEqual(attr_map["44"]["color"]["val"], "red")
+            payload = aiport_server.build_smart_detect_payload(
+                "600000000001", "leave", vtrack, 91000, 5000, snapshots=snaps, attr_map=attr_map
+            )
+            self.assertEqual(payload["descriptors"][0]["attributes"]["color"]["val"], "red")
+
+    def test_miss_cooldowns_scrfd_pose_and_verified_face_filter(self) -> None:
+        # LPR miss cooldown stops stationary unreadable signs from starving face crops
+        voter = lpr_ocr.PlateVoteTracker(miss_limit=4, miss_cooldown_s=5.0)
+        for i in range(3):
+            voter.record_miss(252, now_ts=10.0 + i * 0.3)
+            self.assertTrue(voter.needs_read(252, now_ts=10.05 + i * 0.3))
+        voter.record_miss(252, now_ts=11.0)
+        self.assertFalse(voter.needs_read(252, now_ts=12.0))
+        # Resumes after cooldown elapses
+        self.assertTrue(voter.needs_read(252, now_ts=16.5))
+
+        # Face miss cooldown similarly backs off foliage false positives
+        ftracker = face_embed.FaceEmbedTracker(miss_limit=3, miss_cooldown_s=4.0)
+        for i in range(2):
+            ftracker.record_miss(77, now_ts=20.0 + i * 0.3)
+            self.assertTrue(ftracker.needs_embed(77, now_ts=20.05 + i * 0.3))
+        ftracker.record_miss(77, now_ts=21.0)
+        self.assertFalse(ftracker.needs_embed(77, now_ts=22.0))
+        self.assertTrue(ftracker.needs_embed(77, now_ts=25.5))
+
+        # 5-point head pose estimation (frontal vs turned yaw/roll)
+        frontal = face_embed.estimate_face_pose([(38.3, 51.6), (73.5, 51.6), (56.0, 71.7), (41.5, 92.3), (70.7, 92.3)])
+        self.assertLess(abs(frontal["yaw"]), 1.0)
+        self.assertLess(abs(frontal["roll"]), 1.0)
+        turned = face_embed.estimate_face_pose([(40.0, 50.0), (80.0, 60.0), (75.0, 72.0), (42.0, 90.0), (72.0, 98.0)])
+        self.assertGreater(turned["yaw"], 15.0)
+        self.assertGreater(turned["roll"], 5.0)
+
+        import numpy as np
+        if callable(getattr(np, "asarray", None)):
+            src = [(38.2946, 51.6963), (73.5318, 51.5014), (56.0252, 71.7366), (41.5493, 92.3655), (70.7299, 92.2041)]
+            mat = face_embed.estimate_similarity_transform(src, face_embed._ARCFACE_TEMPLATE)
+            self.assertAlmostEqual(float(mat[0, 0]), 1.0, places=3)
+            self.assertAlmostEqual(float(mat[1, 1]), 1.0, places=3)
+            self.assertAlmostEqual(float(mat[0, 2]), 0.0, places=2)
+
+        # With face_embed_enabled=True, small embedded walk-by face passes while unverified high-conf face waits
+        vec = [round(1.0 / math.sqrt(512), 6)] * 512
+        mixed = [
+            {"track_id": 1, "protect_class": "face", "confidence": 0.48, "hits": 2, "bbox": [0.40, 0.25, 0.422, 0.273], "face_embed": vec},
+            {"track_id": 2, "protect_class": "face", "confidence": 0.85, "hits": 5, "bbox": [0.70, 0.10, 0.78, 0.22]},
+        ]
+        filtered = aiport_server.filter_protect_tracks(mixed, lpr_ocr_enabled=True, face_embed_enabled=True)
+        self.assertEqual([t["track_id"] for t in filtered], [1])
 
 
 if __name__ == "__main__":

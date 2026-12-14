@@ -29,6 +29,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from config_store import ConfigStore
+from face_embed import FaceEmbedTracker
 from lpr_ocr import PlateVoteTracker
 
 DEFAULT_LABELS: Tuple[str, ...] = (
@@ -156,7 +157,7 @@ class AiEngine:
         self,
         config_store: ConfigStore,
         iou_thresh: float = 0.35,
-        track_ttl_s: float = 1.5,
+        track_ttl_s: float = 2.0,
     ) -> None:
         self.config_store = config_store
         self.iou_thresh = iou_thresh
@@ -179,6 +180,12 @@ class AiEngine:
         self._lpr_model_path = ""
         self._lpr_error = ""
         self._lpr_reads = 0
+        self._face_tracker = FaceEmbedTracker()
+        self._face_loaded = False
+        self._face_det_loaded = False
+        self._face_model_path = ""
+        self._face_error = ""
+        self._face_embeds = 0
 
     def mark_pipeline_state(
         self,
@@ -215,6 +222,74 @@ class AiEngine:
             self._lpr_error = error
             if not loaded:
                 self._lpr_tracker.clear_tracks()
+
+    def mark_face_state(
+        self,
+        loaded: bool,
+        det_loaded: bool = False,
+        model_path: str = "",
+        error: str = "",
+    ) -> None:
+        """Update Stage-2 ArcFace embedder + SCRFD verifier state when pipeline changes."""
+        with self._lock:
+            self._face_loaded = bool(loaded)
+            self._face_det_loaded = bool(loaded and det_loaded)
+            if model_path:
+                self._face_model_path = model_path
+            self._face_error = error
+            if not loaded:
+                self._face_tracker.clear_tracks()
+
+    def has_face_verifier(self) -> bool:
+        """Return True when both Stage-2 SCRFD verifier and ArcFace embedder are loaded."""
+        with self._lock:
+            return bool(self._face_loaded and self._face_det_loaded)
+
+    def record_plate_miss(self, track_id: int, now_ts: Optional[float] = None) -> None:
+        """Record an unreadable LPR crop so static signs enter cooldown instead of starving faces."""
+        self._lpr_tracker.record_miss(track_id, now_ts=now_ts)
+
+    def record_face_miss(self, track_id: int, now_ts: Optional[float] = None) -> None:
+        """Record a rejected Stage-2 face crop attempt so stationary foliage backs off."""
+        self._face_tracker.record_miss(track_id, now_ts=now_ts)
+
+    def needs_face_embed(self, track_id: int, now_ts: Optional[float] = None) -> bool:
+        """Return True if `track_id` still benefits from CPU ArcFace samples."""
+        return self._face_tracker.needs_embed(track_id, now_ts=now_ts)
+
+    def record_face_embed(
+        self,
+        track_id: int,
+        embed: List[float],
+        quality: int,
+        blurness: float,
+        pose: Optional[Dict[str, float]] = None,
+        now_ts: Optional[float] = None,
+    ) -> bool:
+        """Store an ArcFace embedding for `track_id` and attach to the active track."""
+        updated = self._face_tracker.record_embed(
+            track_id,
+            embed,
+            quality,
+            blurness,
+            pose=pose,
+            now_ts=now_ts,
+        )
+        best = self._face_tracker.get_best(track_id, now_ts=now_ts) if updated else None
+        mono_now = time.monotonic()
+        with self._lock:
+            self._face_embeds += 1
+            if not updated or best is None:
+                return False
+            face_tr = self._tracks.get(int(track_id))
+            if face_tr is not None:
+                face_tr["face_embed"] = list(best["embed"])
+                face_tr["face_quality"] = int(best["quality"])
+                face_tr["face_blurness"] = float(best["blurness"])
+                face_tr["face_pose"] = dict(best["pose"])
+                face_tr["best_mono"] = mono_now
+                face_tr["last_seen_mono"] = max(float(face_tr.get("last_seen_mono", 0.0)), mono_now)
+        return True
 
     def needs_lpr_read(self, track_id: int, now_ts: Optional[float] = None) -> bool:
         """Return True if `track_id` still benefits from additional plate OCR samples."""
@@ -363,6 +438,12 @@ class AiEngine:
                         tr["plate_text"] = locked_p
                         tr["plate_confidence"] = locked_c
                         tr["plate_candidates"] = self._lpr_tracker.get_candidates(best_tid)
+                    best_face = self._face_tracker.get_best(best_tid, now_ts=t_now)
+                    if best_face is not None:
+                        tr["face_embed"] = list(best_face["embed"])
+                        tr["face_quality"] = int(best_face["quality"])
+                        tr["face_blurness"] = float(best_face["blurness"])
+                        tr["face_pose"] = dict(best_face["pose"])
                 else:
                     tid = self._next_track_id
                     self._next_track_id += 1
@@ -416,6 +497,11 @@ class AiEngine:
                     tr.get("plate_candidates")
                     or [(str(tr["plate_text"]), float(tr.get("plate_confidence", 0.0)))]
                 )
+            if tr.get("face_embed"):
+                item["face_embed"] = list(tr["face_embed"])
+                item["face_quality"] = int(tr.get("face_quality", 0))
+                item["face_blurness"] = float(tr.get("face_blurness", 0.0))
+                item["face_pose"] = dict(tr.get("face_pose") or {"yaw": 0.0, "pitch": 0.0, "roll": 0.0})
             out.append(item)
         return out
 
@@ -467,5 +553,13 @@ class AiEngine:
                     "error": self._lpr_error,
                     "reads": self._lpr_reads,
                     "recent_plates": self._lpr_tracker.get_recent_plates(),
+                },
+                "face": {
+                    "enabled": bool(cfg.get("face_embed_enabled", True)),
+                    "loaded": self._face_loaded,
+                    "det_loaded": self._face_det_loaded,
+                    "model_path": self._face_model_path or str(cfg.get("face_model_path", "")),
+                    "error": self._face_error,
+                    "embeds": self._face_embeds,
                 },
             }
