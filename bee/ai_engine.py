@@ -244,6 +244,7 @@ class AiEngine:
                 plate_tr["plate_confidence"] = locked_conf
                 plate_tr["plate_candidates"] = list(cands)
                 plate_tr["best_mono"] = mono_now
+                plate_tr["last_seen_mono"] = max(float(plate_tr.get("last_seen_mono", 0.0)), mono_now)
                 px1, py1, px2, py2 = plate_tr["bbox"]
                 cx = (float(px1) + float(px2)) * 0.5
                 cy = (float(py1) + float(py2)) * 0.5
@@ -259,6 +260,7 @@ class AiEngine:
                             veh["plate_confidence"] = locked_conf
                             veh["plate_candidates"] = list(cands)
                             veh["best_mono"] = mono_now
+                            veh["last_seen_mono"] = max(float(veh.get("last_seen_mono", 0.0)), mono_now)
         return locked_plate, locked_conf
 
     def ingest(

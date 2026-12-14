@@ -1192,7 +1192,7 @@ class TestLprOcr(unittest.TestCase):
             )
             snaps, _, _, attr_map = srv._build_leave_snapshots(active, wall_ms=50000, stream_ms=2000, best_jpeg=b"J")
             self.assertEqual(snaps[0]["smartDetectSnapshotName"], "Q123AB")
-            self.assertEqual(attr_map[str(veh_tid)]["licensePlate"], "Q123AB")
+            self.assertNotIn("licensePlate", attr_map[str(veh_tid)])
             self.assertEqual(attr_map[str(veh_tid)]["matchedName"], "Q123AB")
             self.assertEqual(attr_map[str(veh_tid)]["namesTopK"][0], "Q123AB")
             self.assertEqual(attr_map[str(veh_tid)]["topKCandidate"][0]["name"], "Q123AB")

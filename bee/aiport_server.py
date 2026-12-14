@@ -1107,7 +1107,7 @@ def build_smart_detect_payload(
                 zone_levels[zid] = conf_int
 
         first_seen_s = float(tr.get("first_seen", wall_ms / 1000.0))
-        first_seen_ms = int(round(first_seen_s * 1000.0))
+        first_seen_ms = min(int(wall_ms), int(round(first_seen_s * 1000.0)))
         duration_ms = max(500, int(wall_ms) - first_seen_ms)
 
         attrs: Dict[str, Any] = {
@@ -2524,53 +2524,88 @@ class AiPortServer:
                 if "excludeZones" in payload and isinstance(payload.get("excludeZones"), (dict, list)):
                     cam["exclude_zones"] = parse_protect_zones(payload["excludeZones"])
                 enabled_sorted = sorted(cam["enabled_types"])
-                n_zones = len(cam.get("zones") or ())
+                zone_summary = [
+                    (int(z["id"]), len(z["polygon"]), sorted(z["object_types"]))
+                    for z in (cam.get("zones") or ())
+                ]
                 n_excludes = len(cam.get("exclude_zones") or ())
             else:
                 enabled_sorted = []
-                n_zones = 0
+                zone_summary = []
                 n_excludes = 0
         if dev_id:
             print(
-                f"[aiport] ChangeSmartDetectSettings cam={dev_id} types={enabled_sorted} zones={n_zones} exclude={n_excludes}",
+                f"[aiport] ChangeSmartDetectSettings cam={dev_id} types={enabled_sorted} zones={zone_summary} exclude={n_excludes}",
                 flush=True,
             )
         return dict(payload)
 
     def _handle_get_request(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        what = str(payload.get("what") or "")
         uri = str(payload.get("uri") or "")
         filename = str(payload.get("filename") or "")
         jpeg_bytes: Optional[bytes] = None
+        hit_cache = False
         if uri:
             if filename:
                 jpeg_bytes = self.snapshots.get(filename)
+                hit_cache = jpeg_bytes is not None
             if not jpeg_bytes:
                 jpeg_bytes = self._read_snapshot_bytes()
         if not uri or not jpeg_bytes:
-            return {"status": "error", "statusCode": 404 if uri else 400}
+            code = 404 if uri else 400
+            print(
+                f"[aiport] GetRequest what={what or '-'} file={filename or '-'} hit={hit_cache} bytes=0 status={code}",
+                flush=True,
+            )
+            return {"status": "error", "statusCode": code}
         try:
             body, content_type = build_multipart_jpeg(jpeg_bytes, filename or "snapshot.jpg")
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-            ctx.load_cert_chain(self.cert_path, self.key_path)
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
             req = urllib.request.Request(
                 uri,
                 data=body,
                 headers={"Content-Type": content_type, "Content-Length": str(len(body))},
                 method="POST",
             )
-            with urllib.request.urlopen(req, context=ctx, timeout=5.0) as resp:
+            if uri.lower().startswith("https://"):
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                ctx.load_cert_chain(self.cert_path, self.key_path)
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+                resp_cm = urllib.request.urlopen(req, context=ctx, timeout=5.0)
+            else:
+                resp_cm = urllib.request.urlopen(req, timeout=5.0)
+            with resp_cm as resp:
                 code = int(getattr(resp, "status", 200))
             if 200 <= code < 300:
                 with self._lock:
                     self._last_error = ""
+            print(
+                f"[aiport] GetRequest what={what or '-'} file={filename or '-'} hit={hit_cache} bytes={len(jpeg_bytes)} status={code}",
+                flush=True,
+            )
             return {"status": "ok" if 200 <= code < 300 else "error", "statusCode": code}
         except Exception as exc:
             with self._lock:
                 self._last_error = f"snapshot upload failed: {exc}"
+            print(
+                f"[aiport] GetRequest ERROR what={what or '-'} file={filename or '-'} hit={hit_cache}: {exc}",
+                flush=True,
+            )
             return {"status": "error", "statusCode": 502}
+
+    @staticmethod
+    def _rank_leave_tracks(tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        cls_order = {"face": 0, "person": 1, "vehicle": 2, "licensePlate": 3}
+        return sorted(
+            tracks,
+            key=lambda tr: (
+                0 if tr.get("plate_text") else 1,
+                cls_order.get(str(tr.get("protect_class") or ""), 4),
+                -float(tr.get("best_confidence") or tr.get("confidence", 0.0)),
+            ),
+        )[:4]
 
     def _build_leave_snapshots(
         self,
@@ -2582,15 +2617,7 @@ class AiPortServer:
         if not tracks:
             return [], "", (0, 0), {}
 
-        cls_order = {"face": 0, "person": 1, "vehicle": 2, "licensePlate": 3}
-        ranked = sorted(
-            tracks,
-            key=lambda tr: (
-                0 if tr.get("plate_text") else 1,
-                cls_order.get(str(tr.get("protect_class") or ""), 4),
-                -float(tr.get("best_confidence") or tr.get("confidence", 0.0)),
-            ),
-        )[:4]
+        ranked = self._rank_leave_tracks(tracks)
 
         fallback_bytes = best_jpeg or self._read_snapshot_bytes()
         lead_bytes = ranked[0].get("_best_jpeg") or fallback_bytes
@@ -2660,7 +2687,6 @@ class AiPortServer:
                     tr.get("plate_candidates")
                     or [(plate_str, float(tr.get("plate_confidence") or conf_f))]
                 )
-                attr_entry["licensePlate"] = plate_str
                 attr_entry["matchedName"] = plate_str
                 attr_entry["namesTopK"] = plate_names_top_k(cands)
                 attr_entry["topKCandidate"] = plate_top_k_candidates(cands)
@@ -2681,13 +2707,14 @@ class AiPortServer:
         stream_ms: int,
         best_jpeg: Optional[bytes],
     ) -> bool:
+        ranked = self._rank_leave_tracks(leave_tracks)
         snaps, full_fov_name, full_fov_size, attr_map = self._build_leave_snapshots(
-            leave_tracks, wall_ms, stream_ms, best_jpeg
+            ranked, wall_ms, stream_ms, best_jpeg
         )
         payload = build_smart_detect_payload(
             dev_id,
             "leave",
-            leave_tracks,
+            ranked,
             wall_ms,
             stream_ms,
             snapshots=snaps,
@@ -2695,7 +2722,15 @@ class AiPortServer:
             full_fov_size=full_fov_size,
             attr_map=attr_map,
         )
-        return self._send_ucp4("EventSmartDetect", payload)
+        sent = self._send_ucp4("EventSmartDetect", payload)
+        objs = sorted({str(d.get("objectType") or "") for d in payload.get("descriptors") or []})
+        plated = sum(1 for d in payload.get("descriptors") or [] if d.get("name"))
+        zones = sorted((payload.get("zonesStatus") or {}).keys())
+        print(
+            f"[aiport] EventSmartDetect leave cam={dev_id} objs={objs} plated={plated} snaps={len(snaps)} zones={zones} ok={sent}",
+            flush=True,
+        )
+        return sent
 
     def _emitter_loop(self) -> None:
         while not self._stop_evt.is_set():
