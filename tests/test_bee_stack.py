@@ -1219,13 +1219,15 @@ class TestLprOcr(unittest.TestCase):
             tracks = [
                 # Unread plate box (road stripe false positive) -> suppressed
                 {"track_id": 1, "protect_class": "licensePlate", "confidence": 0.85, "hits": 3, "bbox": [0.1, 0.2, 0.2, 0.3]},
-                # Tree face without enclosing person -> suppressed
-                {"track_id": 2, "protect_class": "face", "confidence": 0.78, "hits": 3, "bbox": [0.8, 0.1, 0.88, 0.2]},
-                # Enclosing person + valid face inside person -> both kept
+                # Low-conf foliage face (< 0.72) -> suppressed
+                {"track_id": 2, "protect_class": "face", "confidence": 0.60, "hits": 4, "bbox": [0.8, 0.1, 0.88, 0.22]},
+                # Person + standalone face (no enclosing person needed, >= 0.72, hits >= 3, face aspect) -> both kept
                 {"track_id": 3, "protect_class": "person", "confidence": 0.86, "hits": 2, "bbox": [0.1, 0.1, 0.3, 0.6]},
-                {"track_id": 4, "protect_class": "face", "confidence": 0.75, "hits": 2, "bbox": [0.15, 0.12, 0.25, 0.24]},
-                # Low-conf face inside person (< 0.72) -> suppressed
-                {"track_id": 5, "protect_class": "face", "confidence": 0.55, "hits": 3, "bbox": [0.15, 0.12, 0.25, 0.24]},
+                {"track_id": 4, "protect_class": "face", "confidence": 0.78, "hits": 3, "bbox": [0.40, 0.20, 0.45, 0.30]},
+                # Brief flicker face (hits < 3) -> suppressed
+                {"track_id": 5, "protect_class": "face", "confidence": 0.82, "hits": 2, "bbox": [0.40, 0.20, 0.45, 0.30]},
+                # Wide horizontal stripe false face (aspect ~17.8) -> suppressed
+                {"track_id": 10, "protect_class": "face", "confidence": 0.85, "hits": 4, "bbox": [0.20, 0.40, 0.50, 0.43]},
                 # 1-hit flicker below 0.80 -> suppressed
                 {"track_id": 6, "protect_class": "vehicle", "confidence": 0.52, "hits": 1, "bbox": [0.4, 0.4, 0.6, 0.6]},
                 # Plated vehicle + duplicate standalone plate with same plate text -> only vehicle kept

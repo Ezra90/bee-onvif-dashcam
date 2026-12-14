@@ -964,14 +964,9 @@ def filter_protect_tracks(
     face_min_conf: float = 0.72,
 ) -> List[Dict[str, Any]]:
     """Suppress foliage/stripe false positives and promote standalone plates to vehicles."""
-    person_boxes: List[Tuple[float, float, float, float]] = []
     vehicle_plates: Set[str] = set()
     for tr in tracks:
-        cls = str(tr.get("protect_class") or "")
-        box = tr.get("bbox") or []
-        if cls == "person" and len(box) >= 4:
-            person_boxes.append((float(box[0]), float(box[1]), float(box[2]), float(box[3])))
-        elif cls == "vehicle" and tr.get("plate_text"):
+        if str(tr.get("protect_class") or "") == "vehicle" and tr.get("plate_text"):
             vehicle_plates.add(str(tr["plate_text"]))
 
     kept: List[Dict[str, Any]] = []
@@ -1012,18 +1007,14 @@ def filter_protect_tracks(
                 kept.append(promoted)
                 continue
         elif cls == "face":
-            if conf < float(face_min_conf):
+            # privacy.blob emits faces without person boxes; gate on confidence,
+            # consecutive hits, size, and 16:9 face aspect ratio instead.
+            if conf < float(face_min_conf) or hits < 3 or area < 0.0018:
                 continue
-            cx = (x1 + x2) * 0.5
-            cy = (y1 + y2) * 0.5
-            in_person = False
-            for px1, py1, px2, py2 in person_boxes:
-                pw = max(0.01, px2 - px1)
-                ph = max(0.01, py2 - py1)
-                if (px1 - pw * 0.15) <= cx <= (px2 + pw * 0.15) and (py1 - ph * 0.15) <= cy <= (py2 + ph * 0.15):
-                    in_person = True
-                    break
-            if not in_person:
+            bw_px = max(1e-6, (x2 - x1) * 16.0)
+            bh_px = max(1e-6, (y2 - y1) * 9.0)
+            aspect = bw_px / bh_px
+            if not (0.45 <= aspect <= 1.8):
                 continue
 
         kept.append(tr)
@@ -1070,6 +1061,7 @@ def crop_detection_jpeg(
     jpeg_bytes: bytes,
     bbox_norm: List[float],
     max_side: int = 360,
+    min_side: int = 0,
 ) -> Tuple[bytes, int, int]:
     """Produce a padded square JPEG crop centered on `bbox_norm`, returning `(bytes, w, h)`."""
     try:
@@ -1089,7 +1081,7 @@ def crop_detection_jpeg(
         y2 = max(0.0, min(1.0, float(bbox_norm[3]))) * ih
         bw = max(8.0, x2 - x1)
         bh = max(8.0, y2 - y1)
-        side = min(float(min(iw, ih)), max(bw, bh) * 1.4)
+        side = min(float(min(iw, ih)), max(float(min_side), max(bw, bh) * 1.4))
         cx = (x1 + x2) * 0.5
         cy = (y1 + y2) * 0.5
         left = int(round(max(0.0, min(iw - side, cx - side * 0.5))))
@@ -2696,7 +2688,11 @@ class AiPortServer:
             conf_int = max(1, min(99, int(round(conf_f * 100.0))))
             tr_zones = [int(z) for z in (tr.get("matched_zones") or [1])]
 
-            crop_bytes, cw, ch = crop_detection_jpeg(tr_bytes, raw_box)
+            crop_bytes, cw, ch = crop_detection_jpeg(
+                tr_bytes,
+                raw_box,
+                min_side=120 if obj_type == "face" else 0,
+            )
             fname = f"smartdetectsnap_zone_{tid}_{tr_wall}.jpg"
             self.snapshots.put(fname, crop_bytes)
 
