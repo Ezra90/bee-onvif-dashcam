@@ -18,7 +18,7 @@ views:
           - type: markdown
             content: |
               ## {{ states('input_text.bee_dashcam_label') | default('Front Dashcam', true) }} · Bee AI Dashcam
-              **Mode:** {{ state_attr('sensor.bee_dashcam_telemetry', 'mode') | default('4k_pure') }} · **Protect AI Port:** {{ 'Connected' if is_state('binary_sensor.bee_dashcam_aiport_connected', 'on') else 'Disconnected / ONVIF' }} (`{{ state_attr('sensor.bee_dashcam_aiport_events', 'controller') | default('--') }}`)
+              **Mode:** {{ state_attr('sensor.bee_dashcam_telemetry', 'mode') | default('4k_pure') }} · **Protect AI Port:** {{ 'Connected' if is_state('binary_sensor.bee_dashcam_ai_port_connected', 'on') else 'Disconnected / ONVIF' }} (`{{ state_attr('sensor.bee_dashcam_ai_port_events', 'controller') | default('--') }}`)
               **Sync:** {{ states('sensor.bee_dashcam_config_sync') }} (`{{ state_attr('sensor.bee_dashcam_config_sync', 'config_hash') | default('--') }}`) · **Last Plate:** {{ states('sensor.bee_dashcam_lpr_last_plate') }} ({{ state_attr('sensor.bee_dashcam_lpr_last_plate', 'reads') | default(0) }} reads)
 
       - type: grid
@@ -90,13 +90,13 @@ views:
               {% endif %}
             secondary: >-
               {% if is_state('binary_sensor.bee_dashcam_online', 'on') %}
-                Plate: {{ states('sensor.bee_dashcam_lpr_last_plate') }} · {{ state_attr('sensor.bee_dashcam_aiport_events', 'state') | default(states('sensor.bee_dashcam_aiport_events')) }} ev
+                Plate: {{ states('sensor.bee_dashcam_lpr_last_plate') }} · {{ states('sensor.bee_dashcam_ai_port_events') }} ev
               {% else %}
                 VPU AI + LPR paused
               {% endif %}
             icon: mdi:brain
             icon_color: >-
-              {% if is_state('binary_sensor.bee_dashcam_aiport_connected', 'on') %}blue
+              {% if is_state('binary_sensor.bee_dashcam_ai_port_connected', 'on') %}blue
               {% elif is_state('binary_sensor.bee_dashcam_online', 'on') %}purple
               {% else %}grey{% endif %}
             layout: vertical
@@ -182,9 +182,9 @@ views:
                 name: AI Confidence Threshold
               - entity: input_number.bee_dashcam_lpr_shutter_limit_us
                 name: Daytime LPR Shutter Cap (µs)
-              - entity: binary_sensor.bee_dashcam_aiport_connected
+              - entity: binary_sensor.bee_dashcam_ai_port_connected
                 name: Protect AI Port Connected
-              - entity: sensor.bee_dashcam_aiport_events
+              - entity: sensor.bee_dashcam_ai_port_events
                 name: Protect AI Events Emitted
               - entity: sensor.bee_dashcam_lpr_last_plate
                 name: Last Read Plate

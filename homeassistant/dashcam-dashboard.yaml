@@ -20,7 +20,7 @@ views:
             name: Connection
             color: green
           - type: tile
-            entity: binary_sensor.bee_dashcam_aiport_connected
+            entity: binary_sensor.bee_dashcam_ai_port_connected
             name: Protect AI Port
             color: blue
           - type: tile
@@ -77,14 +77,14 @@ views:
                 entity: sensor.bee_dashcam_lpr_last_plate
                 attribute: recent_plates
                 name: Recent Plates
-              - entity: sensor.bee_dashcam_aiport_events
+              - entity: sensor.bee_dashcam_ai_port_events
                 name: Protect AI Events Emitted
               - type: attribute
-                entity: sensor.bee_dashcam_aiport_events
+                entity: sensor.bee_dashcam_ai_port_events
                 attribute: controller
                 name: Protect Controller
               - type: attribute
-                entity: sensor.bee_dashcam_aiport_events
+                entity: sensor.bee_dashcam_ai_port_events
                 attribute: active_sinks
                 name: Active FLV Sinks
 
